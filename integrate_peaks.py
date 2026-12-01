@@ -131,10 +131,13 @@ def integrate_peaks_md_box_memorysafe(
 
     # --- Step 2: optional preassignment (memory-safe) ---
     # We assign each event to at most one peak, but we do it WITHOUT NxM arrays.
+    N_peak = peaks_xyz.shape[0]
     if preassign_nonoverlapping:
+        print(f"Calc", end="\r")
         event_to_peak = np.full(N, -1, dtype=np.int64)
 
         for j, peak in enumerate(peaks_xyz):
+            print(f"Step A. Progress: {100*(j+1)/N_peak:5.1f}%", end="\r")
             diff = np.abs(events_xyz - peak)
             mask_peak = np.all(diff <= box_half_sizes, axis=1)
 
@@ -144,6 +147,7 @@ def integrate_peaks_md_box_memorysafe(
 
     # --- Step 3: integrate peak-by-peak ---
     for j, peak in enumerate(peaks_xyz):
+        print(f"Step B. Progress: {100*(j+1)/N_peak:5.1f}%", end="\r")
 
         if preassign_nonoverlapping:
             mask_peak = (event_to_peak == j)

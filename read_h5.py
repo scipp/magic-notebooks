@@ -320,7 +320,7 @@ def read_component_positions_from_nexus(f_nexus: str):
 
 
 
-def read_magic_from_nexus(f_nexus):
+def read_magic_from_nexus(f_nexus) -> sc.DataArray:
 
     dg_magic = sc.DataGroup()
     dg_magic["delta_L"] = sc.scalar(0.0, unit="m")

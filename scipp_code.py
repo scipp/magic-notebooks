@@ -4,17 +4,18 @@
 
 import os
 import pathlib
+import importlib
+import inspect
+
 import numpy 
 from numpy.lib import recfunctions as rfn
 import scipy
 from scipy.ndimage import label, center_of_mass, sum as ndi_sum
-
 import matplotlib.pyplot as plt
 
 import scipp as sc
 from scippneutron.conversion import graph
-
-import inspect
+import scippnexus as snx
 import plopp
 
 import read_h5
@@ -25,52 +26,21 @@ import peak_find
 import get_ub
 import integrate_peaks
 import operations_with_da
-
 import np_cryst_functions
-
 from resolver import ParameterResolver
+import code_mridul
 
-import importlib
-
-
-import mridul_position
 
 # Preprocessing
 
 # Load Event Data
-
 # The data processing pipeline is currently designed for simulated data.  
 
 # Uncomment the cell below to run a McStas simulation using the provided [McStas model](https://git.esss.dk/dmsc-instrumentmodels/magic). This will take some time.
 
 # The simulation file contains information about event data on the detector and information from the cave monitor
-import scippnexus
-dg_nexus = scippnexus.load('mccode.nxs')
-detector_a = dg_nexus['entry']['instrument']['magic_detector_a']
-event_ids = detector_a['magic_detector_a_event_data'].coords['detector_number'].values
-mridul_position.event_positions(dg_nexus, event_ids)
 
-vertices = detector_a["pixel_shape"]["vertices"].to(unit="m")
-detector_number_size = vertices.size//8
-vertices_fold = vertices.fold(
-            dim="vertex",
-            sizes={"detector_number": detector_number_size, "faces": 4, 'side':2},
-        )
-
-vertices_lr = sc.mean(vertices_fold, dim='faces')
-A = vertices_lr.values
-idx = numpy.arange(A.shape[0]) % 2
-result = A[numpy.arange(A.shape[0]), idx,:]
-local_position = sc.vectors(dims=('detector_number',), values = result, unit='m')
-
-
-
-transform = detector_a["depends_on"].compute()
-transform = transform["time", 0].data
-
-
-
-f_nexus_data = r"/Users/iuriikibalin/Documents/files/Areas/ESS/McStas_Simulation_MAGiC/sim_SC_test/mccode.h5"
+f_nexus_data = r"/Users/iuriikibalin/Documents/files/Areas/ESS/McStas_Simulation_MAGiC/SC_fe4o5_10/mccode.h5"
 dg_magic = read_h5.read_magic_from_nexus(f_nexus_data)
 
 dg_sample = dg_magic['sample']
@@ -89,7 +59,6 @@ da_reduced = da_reduced.transform_coords(
     graph=magic_graphs.graph_detector,
     rename_dims=False
 )
-
 operations_with_da.move_data_from_dg_magic_to_da_reduced(dg_magic, da_reduced)
 da_reduced = da_reduced.transform_coords(('norm_Q', 'Qx', ), graph=magic_graphs.graph_qvec, rename_dims=False)
 
@@ -110,55 +79,84 @@ da_hist_tgn = da_reduced.hist(
 peaks_tgn = operations_with_da.find_peaks_hist(da_hist_tgn, threshold=0.1, flag_variance=True, binary_dilation=2)
 
 
+m_b = np_cryst_functions.calc_b_matrix(
+    2.890600,
+    9.802400,
+    12.580400,
+    numpy.pi/2,
+    numpy.pi/2,
+    numpy.pi/2,
+)
+
+da_reduced.coords['delta_t'] = sc.scalar(0.39, unit='ms').to(unit='s')
+
+del da_reduced.coords['wavelength']
+del da_reduced.coords['tof']
+da_reduced = da_reduced.transform_coords(
+    ('wavelength', ),
+    graph=magic_graphs.graph_qvec,
+)
 
 events_xyz = numpy.array([
     da_reduced.coords['event_gamma'].values, 
     da_reduced.coords['event_nu'].values, 
-    da_reduced.coords['toa'].values,
+    da_reduced.coords['wavelength'].values,
 ], dtype=float)
 
 events_weight = da_reduced.data.values
 
 
+sample_omega = numpy.pi / 2.
+sample_chi = 0.
+sample_phi = 0.
 
-peaks_xyz_sigma = numpy.array([
-    peaks_tgn.coords['event_gamma_sigma'].values, 
-    peaks_tgn.coords['event_nu_sigma'].values, 
-    peaks_tgn.coords['toa_sigma'].values,
+m_r = np_cryst_functions.calc_sample_rotation(
+    sample_omega,
+    sample_chi,
+    sample_phi,
+)
+
+m_ub = np_cryst_functions.to_ub_ess @ m_b
+
+
+
+delta_gamma = numpy.radians(0.5)
+delta_nu = numpy.radians(0.5)
+delta_wavelength = 0.075
+
+
+
+coeff = 1.2
+
+box_half_sizes = coeff * numpy.array([
+    delta_gamma,
+    delta_nu,
+    delta_wavelength,
 ], dtype=float)
 
-box_half_sizes = 3. * peaks_xyz_sigma.mean(axis=1) / 2.
 bg_inner_half_sizes = box_half_sizes
-bg_outer_half_sizes = bg_inner_half_sizes + box_half_sizes * 0.5
+bg_outer_half_sizes = bg_inner_half_sizes + box_half_sizes * 1.2
 
-m_ub = numpy.array([[1./2., 0, 0], [0, 1./4.5, 0], [0, 0, 1./10.]], dtype=float)
-m_r = numpy.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
-lambda_min, lambda_max = 0.5, 3.5
 
-importlib.reload(np_cryst_functions)
+gamma_min, nu_min, lambda_min = events_xyz.min(axis=1)
+gamma_max, nu_max, lambda_max = events_xyz.max(axis=1)
 
 np_peak = np_cryst_functions.generate_peak_data(
     m_ub,
     m_r,
+    gamma_min=gamma_min,
+    gamma_max=gamma_max,
+    nu_min=nu_min,
+    nu_max=nu_max,
     lambda_min=lambda_min,
     lambda_max=lambda_max,
 )
 
-delta_l = da_reduced.coords['delta_L'].values
-delta_t = da_reduced.coords['delta_t'].values 
-l_total = da_reduced.coords['Ltotal'].values.mean()
 
-toa = delta_t + 0.001 * (l_total-delta_l)/3.9556/np_peak['wavelength']
-
-np_peak = rfn.append_fields(
-    np_peak,
-    names='toa',
-    data=toa,
-    dtypes='f8',
-    usemask=False
+peaks_xyz = numpy.stack(
+    [np_peak['gamma'], np_peak['nu'], np_peak['wavelength']],
+    axis=0,
 )
-
-peaks_xyz = numpy.stack([np_peak['gamma'], np_peak['nu'], np_peak['toa']], axis=0)
 
 
 preassign_nonoverlapping, ls_problems, l_peak_problem_ind = \
@@ -179,11 +177,175 @@ intensity, error = integrate_peaks.integrate_peaks_md_box_memorysafe(
     events_weight,
     peaks_xyz.T,
     box_half_sizes,
-    bg_inner_half_sizes=bg_inner_half_sizes,
-    bg_outer_half_sizes=bg_outer_half_sizes,
+    bg_inner_half_sizes=None, # bg_inner_half_sizes,
+    bg_outer_half_sizes=None, # bg_outer_half_sizes,
     metadata_mask=None,
     preassign_nonoverlapping=preassign_nonoverlapping,
 )
+
+
+intensity_2, error_2 = integrate_peaks.integrate_peaks_md_box_memorysafe(
+    events_xyz.T,
+    events_weight,
+    peaks_xyz.T,
+    1.3*box_half_sizes,
+    bg_inner_half_sizes=1.3*bg_inner_half_sizes,
+    bg_outer_half_sizes=1.3*bg_outer_half_sizes,
+    metadata_mask=None,
+    preassign_nonoverlapping=preassign_nonoverlapping,
+)
+
+for ind, int1, err1, int2, err2 in zip(l_ind, intensity, error, intensity_2, error_2):
+    val = np_peak[ind]
+    print(f"{val['h']:3.0f} {val['k']:3.0f} {val['l']:3.0f} {int1:10.2f} {int2:10.2f} {err2:10.2f}")
+
+visualize_peak_histograms(
+    peaks_xyz.T,
+    events_xyz.T,
+    events_weight,
+    box_half_sizes,
+    bg_inner_half_sizes,
+    bg_outer_half_sizes,
+    l_ind[4],
+    bins_1d=20,
+    bins_2d=20
+)
+
+
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+def visualize_peak_histograms(
+    peaks_xyz,
+    events_xyz,
+    events_weight,
+    box_half_sizes,
+    bg_inner_half_sizes,
+    bg_outer_half_sizes,
+    index_peaks,
+    bins_1d=120,
+    bins_2d=120
+):
+    peak = peaks_xyz[index_peaks]
+    diff = events_xyz - peak
+
+    # Masks
+    mask_peak = np.all(np.abs(diff) <= box_half_sizes, axis=1)
+    mask_bg_inner = np.all(np.abs(diff) <= bg_inner_half_sizes, axis=1)
+    mask_bg_outer = np.all(np.abs(diff) <= bg_outer_half_sizes, axis=1)
+    mask_bg = mask_bg_outer & (~mask_bg_inner)
+
+    x, y, z = events_xyz.T
+    w = events_weight
+
+    # ---------------------------------------------------------
+    # 1D HISTOGRAMS with LOCAL BINNING
+    # ---------------------------------------------------------
+    fig, axes = plt.subplots(1, 3, figsize=(18, 4))
+    coords = [x, y, z]
+    labels = ["x", "y", "z"]
+
+    for ax, coord, label in zip(axes, coords, labels):
+        idx = labels.index(label)
+
+        # Local bin edges around peak
+        lo = peak[idx] - bg_outer_half_sizes[idx]
+        hi = peak[idx] + bg_outer_half_sizes[idx]
+        bins = np.linspace(lo, hi, bins_1d + 1)
+
+        # Weighted histogram (all events in region)
+        # mask_local = (coord >= lo) & (coord <= hi)
+        # ax.hist(coord[mask_local], bins=bins, weights=w[mask_local],
+        #         color="gray", alpha=0.4, label="All events")
+
+        # Peak region
+        ax.hist(coord[mask_peak], bins=bins, weights=w[mask_peak],
+                color="red", alpha=0.6, label="Peak")
+
+        # Background region
+        ax.hist(coord[mask_bg], bins=bins, weights=w[mask_bg],
+                color="blue", alpha=0.4, label="Background")
+
+        # Borders
+        ax.axvline(peak[idx] - box_half_sizes[idx], color="red", linestyle="--")
+        ax.axvline(peak[idx] + box_half_sizes[idx], color="red", linestyle="--")
+
+        ax.axvline(lo, color="blue", linestyle=":")
+        ax.axvline(hi, color="blue", linestyle=":")
+
+        ax.set_xlabel(label)
+        ax.set_ylabel("Weighted counts")
+        ax.set_title(f"1D weighted histogram along {label}")
+
+    plt.tight_layout()
+    plt.show()
+
+    # ---------------------------------------------------------
+    # 2D HISTOGRAMS with LOCAL BINNING
+    # ---------------------------------------------------------
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+    pairs = [
+        (x, y, "x", "y"),
+        (x, z, "x", "z"),
+        (y, z, "y", "z")
+    ]
+
+    for ax, c1, c2, l1, l2 in zip(axes, *zip(*pairs)):
+        idx1 = ["x","y","z"].index(l1)
+        idx2 = ["x","y","z"].index(l2)
+
+        # Local bin edges
+        lo1 = peak[idx1] - bg_outer_half_sizes[idx1]
+        hi1 = peak[idx1] + bg_outer_half_sizes[idx1]
+        lo2 = peak[idx2] - bg_outer_half_sizes[idx2]
+        hi2 = peak[idx2] + bg_outer_half_sizes[idx2]
+
+        bins1 = np.linspace(lo1, hi1, bins_2d + 1)
+        bins2 = np.linspace(lo2, hi2, bins_2d + 1)
+
+        # Local mask
+        mask_local = (
+            (c1 >= lo1) & (c1 <= hi1) &
+            (c2 >= lo2) & (c2 <= hi2)
+        )
+
+        # Weighted 2D histogram
+        ax.hist2d(c1[mask_local], c2[mask_local],
+                  bins=[bins1, bins2], weights=w[mask_local],
+                  cmap="Greys", alpha=1.0)
+
+        # # Peak region overlay
+        # ax.hist2d(c1[mask_peak], c2[mask_peak],
+        #           bins=[bins1, bins2], weights=w[mask_peak],
+        #           cmap="Reds", alpha=0.7)
+
+        # # Background overlay
+        # ax.hist2d(c1[mask_bg], c2[mask_bg],
+        #           bins=[bins1, bins2], weights=w[mask_bg],
+        #           cmap="Blues", alpha=0.5)
+
+        # Borders
+        ax.axvline(peak[idx1] - box_half_sizes[idx1], color="red", linestyle="--")
+        ax.axvline(peak[idx1] + box_half_sizes[idx1], color="red", linestyle="--")
+        ax.axhline(peak[idx2] - box_half_sizes[idx2], color="red", linestyle="--")
+        ax.axhline(peak[idx2] + box_half_sizes[idx2], color="red", linestyle="--")
+
+        ax.axvline(lo1, color="blue", linestyle=":")
+        ax.axvline(hi1, color="blue", linestyle=":")
+        ax.axhline(lo2, color="blue", linestyle=":")
+        ax.axhline(hi2, color="blue", linestyle=":")
+
+        ax.set_xlabel(l1)
+        ax.set_ylabel(l2)
+        ax.set_title(f"Weighted 2D histogram: {l1}-{l2}")
+
+    plt.tight_layout()
+    plt.show()
+
+
+
 
 np_peak_small = np_peak[l_ind]
 

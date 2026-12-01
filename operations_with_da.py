@@ -14,6 +14,23 @@ import np_cryst_functions
 import peak_find_scipy
 import peak_find_skimage 
 
+
+def get_flag_range_and_points_number(range, default_min, default_max):
+    """range is (min, max, step)
+    """
+    points_number = 0
+    flag_range = range[2].to(unit=default_min.unit) > sc.scalar(0, unit=default_min.unit)
+    val_min = default_min
+    val_max = default_max
+    if range[0].to(unit=default_min.unit) != sc.scalar(0, unit=default_min.unit):
+        val_min = range[0].to(unit=default_min.unit)
+    if range[1].to(unit=default_min.unit) != sc.scalar(0, unit=default_min.unit):
+        val_max = range[1].to(unit=default_min.unit)
+    if flag_range:
+        points_number = int(numpy.round(((val_max-val_min)/range[2]).value, 0)) + 1
+    return flag_range, (val_min, val_max, points_number)
+
+
 def get_da_reduced(detector, bin_toa, count_min=0, delta_L_m:float=0., delta_t_ms:float=3.):    
     detector_hist = detector.hist(toa=bin_toa)
     detector_hist.coords['toa'] = sc.midpoints(detector_hist.coords['toa'])
