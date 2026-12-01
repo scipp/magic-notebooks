@@ -1,6 +1,7 @@
 # MAGiC single-crystal data reduction (Mantid)
 
-Takes ESS NeXus event files of MAGiC - from `../mcstas_to_nexus/` or, later,
+Takes ESS NeXus event files of MAGiC - converted from McStas with
+`magic/extra/mcstas_to_nexus/batch_convert.py --mantid` or, later,
 from the instrument - and gives integrated intensities (h k l, I, sigma). It
 imports nothing from the conversion block; it needs only the NeXus files (the
 instrument definition is embedded in them) and a vanadium run.
@@ -143,7 +144,7 @@ section 2 (Mantid 6.16.1, 29 Sep 2026):
 * Reflections with d < 0.7 Å (|Q| 9–11 Å⁻¹, λ 0.66–0.75 Å) come out 20–40 %
   too strong; not understood yet. `--d-range 0.7,20` leaves them out.
 * Runs keep a common scale only if they were converted with the same
-  `--events-per-weight` (../mcstas_to_nexus/README.md); files converted
+  `--events-per-weight` (magic/extra/mcstas_to_nexus/README.md); files converted
   before 9 Nov 2026 used a fixed event count and need one robust scale.
 * The refined cell is ~0.8 % too large (weak high-|Q| peaks pull it); the
   given cell is the better value.

@@ -135,8 +135,7 @@ def icon(label, accent, accent_dark, neb1, neb2, mode='color', R=300):
 <rect x="16" y="16" width="480" height="480" rx="104" fill="none" stroke="#c9a8ff" stroke-opacity="0.5" stroke-width="3"/>
 </svg>'''
 
-V = {"McStas": ("#bff4ff", "#0b2a44", "#ff5fd2", "#2fd4ff"),
-     "Mantid": ("#b9ffd2", "#0b3a26", "#ff5fd2", "#3dffa0"),
+V = {"Mantid": ("#b9ffd2", "#0b3a26", "#ff5fd2", "#3dffa0"),
      "Scipp":  ("#ffe0a8", "#3f2808", "#ff8a3d", "#2fd4ff"),
      "NeXus":  ("#ffc6ec", "#3d0d2e", "#b06bff", "#ff5fd2")}
 import sys
