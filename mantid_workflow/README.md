@@ -19,7 +19,7 @@ through the cell given to the reduction.
 ```
 batch_convert.py          step 1: McStas .h5 -> NeXus (scipp environment)
 magic_workflow.py         step 2: NeXus -> integrated intensities (Mantid)
-README_magic_workflow.md  this guide
+README.md                 this guide
 dependencies/             used by batch_convert.py, not run directly
     read_h5.py                     reads the McStas detector events
     voxelization.py                the detector voxel model: assigns the detector IDs
