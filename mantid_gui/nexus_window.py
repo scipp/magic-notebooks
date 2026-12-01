@@ -28,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import engine as engine_module                      # noqa: E402
 from qt_compat import QtCore, QtGui, QtWidgets, Signal  # noqa: E402
 
 try:
@@ -833,7 +834,9 @@ class NexusWindow(QtWidgets.QMainWindow):
         self.workflow = workflow
         self.reduction = None
         self.converter = None
+        self.launch_directory = engine_module.normalize_workdir(os.getcwd())
         self.settings = QtCore.QSettings("MAGiC", "nexus_window")
+        self.ui_settings = QtCore.QSettings("MAGiC", "mantid_gui")
         self.setWindowTitle("MAGiC — NeXus files")
         icon = os.path.join(HERE, "icons", "MAGiC_NeXus.png")
         if os.path.exists(icon):
@@ -850,8 +853,7 @@ class NexusWindow(QtWidgets.QMainWindow):
         self.files.selected.connect(self._select)
         rl.addWidget(self.files, 1)
         row = QtWidgets.QHBoxLayout()
-        for text, slot in (("Add files…", self.add_files),
-                           ("Add folder…", self.add_folder),
+        for text, slot in (("Add NeXus files…", self.add_files),
                            ("Remove", self.files.remove_selected)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(slot)
@@ -889,9 +891,12 @@ class NexusWindow(QtWidgets.QMainWindow):
     def _menus(self):
         bar = self.menuBar()
         f = bar.addMenu("&File")
-        f.addAction("Add files…", self.add_files, QtGui.QKeySequence.Open)
-        f.addAction("Add folder…", self.add_folder)
+        f.addAction("Add NeXus files…", self.add_files,
+                    QtGui.QKeySequence.Open)
         f.addAction("Remove selected", self.files.remove_selected)
+        f.addSeparator()
+        f.addAction("Set Working Directory…",
+                    self.choose_working_directory)
         f.addSeparator()
         f.addAction("Quit", self.close, QtGui.QKeySequence.Quit)
         w = bar.addMenu("&Windows")
@@ -907,20 +912,35 @@ class NexusWindow(QtWidgets.QMainWindow):
             self, "MAGiC", __doc__))
 
     def add_files(self):
-        start = self.settings.value("last_dir", os.getcwd())
+        start = self.settings.value("last_dir", self.launch_directory)
+        start = engine_module.normalize_workdir(start, self.launch_directory)
+        if not os.path.isdir(start):
+            start = self.launch_directory
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "NeXus files", start, NEXUS)
+            self, "Add NeXus files", start, NEXUS)
         if paths:
             self.settings.setValue("last_dir", os.path.dirname(paths[0]))
             self._busy(lambda: self.files.add(paths))
 
-    def add_folder(self):
-        start = self.settings.value("last_dir", os.getcwd())
-        folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "folder with NeXus files", start)
-        if folder:
-            self.settings.setValue("last_dir", folder)
-            self._busy(lambda: self.files.add(nexus_in(folder)))
+    def working_directory(self):
+        path = self.ui_settings.value(
+            "working_directory", self.launch_directory)
+        return engine_module.normalize_workdir(path, self.launch_directory)
+
+    def choose_working_directory(self):
+        if self.reduction is not None and self.reduction._running:
+            QtWidgets.QMessageBox.information(
+                self, "Workflow running",
+                "Wait for the current workflow step to finish.")
+            return
+        path = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Choose working directory", self.working_directory())
+        if path:
+            path = engine_module.normalize_workdir(path, self.launch_directory)
+            self.ui_settings.setValue("working_directory", path)
+            if self.reduction is not None:
+                self.reduction.set_working_directory(path)
+            self.statusBar().showMessage("Working directory: %s" % path, 10000)
 
     def _busy(self, job):
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)

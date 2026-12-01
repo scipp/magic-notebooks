@@ -158,6 +158,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
+        self.launch_directory = engine_module.normalize_workdir(os.getcwd())
+        self.ui_settings = QtCore.QSettings("MAGiC", "mantid_gui")
         self.worker = None
         self.cache = {}                 # (tag, view) -> data
         self._pending = set()           # Q requests made while busy
@@ -166,6 +168,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowIcon(QtGui.QIcon(os.path.join(HERE, "icons", "MAGiC_Mantid.png")))
         self.resize(1500, 950)
         self._build()
+        self._menus()
+
+    def _menus(self):
+        menu = self.menuBar().addMenu("&File")
+        self.working_directory_action = menu.addAction(
+            "Set Working Directory…", self.choose_working_directory)
 
     # ---------------------------------------------------------------- UI --
     def _build(self):
@@ -177,12 +185,14 @@ class MainWindow(QtWidgets.QMainWindow):
                            "window's workflow")
         convert.clicked.connect(self._open_converter)
         lay.addWidget(convert)
-        lay.addWidget(QtWidgets.QLabel("<b>Files</b>  (tick V = vanadium)"))
+        lay.addWidget(QtWidgets.QLabel(
+            "<b>Input NeXus files</b>  (raw data are read in place; tick V "
+            "for vanadium)"))
         self.files = FileTable()
         self.files.setMinimumHeight(130)
         lay.addWidget(self.files, 1)
         row = QtWidgets.QHBoxLayout()
-        add = QtWidgets.QPushButton("Add…")
+        add = QtWidgets.QPushButton("Add NeXus files…")
         add.clicked.connect(self._add_files)
         rm = QtWidgets.QPushButton("Remove")
         rm.clicked.connect(self.files.remove_selected)
@@ -206,12 +216,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.f_norm.addItems(["depth", "groups"])
         self.f_idf = QtWidgets.QLineEdit("")
         self.f_out = QtWidgets.QLineEdit("gui_run")
-        self.f_dir = QtWidgets.QLineEdit(os.getcwd())
-        pick_dir = QtWidgets.QPushButton("…")
-        pick_dir.clicked.connect(self._pick_dir)
-        dir_row = QtWidgets.QHBoxLayout()
-        dir_row.addWidget(self.f_dir, 1)
-        dir_row.addWidget(pick_dir)
         self.f_md = QtWidgets.QCheckBox("keep MD workspaces (Q-space cloud; "
                                         "needs memory)")
         self.f_md.setChecked(True)
@@ -223,7 +227,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "proposed by step 2", self.f_tth: "--two-theta-min; empty = "
             "proposed by step 2", self.f_unwrap: "--unwrap auto|ms; empty = off",
             self.f_idf: "--idf; empty = the geometry embedded in the files",
-            self.f_out: "--out, stem of the files written (in the folder)"}
+            self.f_out: "--out, stem of the files written in the working "
+            "directory"}
         for w, t in tips.items():
             w.setToolTip(t)
         form.addRow("cell", self.f_cell)
@@ -235,7 +240,6 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("norm model", self.f_norm)
         form.addRow("IDF", self.f_idf)
         form.addRow("output stem", self.f_out)
-        form.addRow("folder", dir_row)
         form.addRow("", self.f_md)
         form.addRow("extra", self.f_extra)
         lay.addLayout(form)
@@ -324,21 +328,42 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log.appendPlainText(text)
 
     def _add_files(self):
+        paths = self.files.paths()
+        start_dir = (os.path.dirname(paths[-1]) if paths
+                     else self.launch_directory)
+        if not os.path.isdir(start_dir):
+            start_dir = self.launch_directory
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "NeXus files", self.f_dir.text(), NEXUS)
+            self, "NeXus files", start_dir, NEXUS)
         self.files.add(paths)
 
-    def _pick_dir(self):
+    def choose_working_directory(self):
         path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Output folder", self.f_dir.text())
+            self, "Choose working directory", self.working_directory())
         if path:
-            self.f_dir.setText(path)
+            self.set_working_directory(path)
+
+    def working_directory(self):
+        path = self.ui_settings.value(
+            "working_directory", self.launch_directory)
+        path = engine_module.normalize_workdir(path, self.launch_directory)
+        return path
+
+    def set_working_directory(self, path):
+        path = engine_module.normalize_workdir(path, self.launch_directory)
+        self.ui_settings.setValue("working_directory", path)
+        if self.engine.settings is not None:
+            self.engine.settings.workdir = path
+        self.say("working directory: %s" % path)
+        return path
 
     def _settings(self):
         s = engine_module.Settings()
         van = self.files.vanadium()
-        s.runs = [p for p in self.files.paths() if p != van]
-        s.vanadium = van
+        s.runs = [os.path.abspath(os.path.expanduser(p))
+                  for p in self.files.paths() if p != van]
+        s.vanadium = (os.path.abspath(os.path.expanduser(van))
+                      if van else None)
         s.cell = self.f_cell.text()
         s.centring = self.f_centring.currentText()
         s.t0 = self.f_t0.text()
@@ -348,7 +373,7 @@ class MainWindow(QtWidgets.QMainWindow):
         s.norm_model = self.f_norm.currentText()
         s.idf = self.f_idf.text()
         s.out = self.f_out.text()
-        s.workdir = self.f_dir.text() or os.getcwd()
+        s.workdir = self.working_directory()
         s.keep_md = self.f_md.isChecked()
         s.extra = self.f_extra.text()
         return s
@@ -357,6 +382,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for w in list(self.step_buttons.values()) + [self.run_all, self.apply,
                                                       self.export]:
             w.setEnabled(not on)
+        self.working_directory_action.setEnabled(not on)
         self.status.setText(text)
         if not on:
             self._set_step_state()

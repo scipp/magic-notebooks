@@ -42,8 +42,8 @@ below opens from **Windows → Data reduction…** (Ctrl+R), the converter from
 alone, as before; `--demo` and `--workflow` work as before (the reduction
 window is built when it is first opened).
 
-- **Right: the file list.** **Add files…**, **Add folder…** (all `*.nxs/*.nx5/*.hdf/*.h5`),
-  or drag files/folders onto it. Under each name a line read from the file:
+- **Right: the file list.** **Add NeXus files…** or drag NeXus files/folders
+  onto it. Under each name a line read from the file:
   sample name, `merged` when a setting changes during the file, ω, bank A/B
   angles, spin flipper, pulse-shaping chopper speed, number of events, size.
   The tooltip has the rest (start/end time, banks with events, every value).
@@ -139,8 +139,13 @@ The fields are remembered between sessions (QSettings "MAGiC/convert_window").
 ## Use
 
 1. **Add…** the NeXus files. Tick **V** on the vanadium: that one file becomes `--norm`, and all the others are sample runs. A file whose name contains "vanad" is ticked automatically.
-2. Set the options. They are the workflow's command-line options:
-   - cell, centring, t0, λ band, 2θ min, unwrap, norm model, IDF, output stem and folder;
+2. Set the options. Input NeXus files can stay in their raw-data directory;
+   they are read in place and are not moved. Select **File → Set Working
+   Directory…** for reduction results (the choice is remembered between
+   sessions). Workflow CSV, INT and log files are written there; **Export
+   hkl…** opens there by default. The other options are the workflow's
+   command-line options:
+   - cell, centring, t0, λ band, 2θ min, unwrap, norm model, IDF and output stem;
    - **keep MD**;
    - **extra** for any other option, e.g. `--ub-per-run`, `--peak-sigmas 3,4` or `--gamma 60`.
 

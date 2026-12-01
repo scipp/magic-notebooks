@@ -82,6 +82,13 @@ def default_workflow_path():
                                          "data_reduction", "magic_workflow.py"))
 
 
+def normalize_workdir(path, base_dir=None):
+    path = os.path.expanduser(str(path or base_dir or os.getcwd()))
+    if not os.path.isabs(path) and base_dir:
+        path = os.path.join(base_dir, path)
+    return os.path.abspath(path)
+
+
 class Settings:
     """What the left panel holds; turned into the workflow's command line."""
 
@@ -155,6 +162,7 @@ class Engine:
         self.mw = module
         self.settings = settings
         self.done = set()
+        settings.workdir = normalize_workdir(settings.workdir)
         os.makedirs(settings.workdir, exist_ok=True)
         os.chdir(settings.workdir)
         with self._captured(emit):
@@ -163,7 +171,7 @@ class Engine:
             raise ValueError("the workflow refused these options (see log)")
         emit("workflow : %s" % path)
         emit("command  : magic_workflow.py %s" % " ".join(settings.argv()))
-        emit("folder   : %s" % settings.workdir)
+        emit("working directory: %s" % settings.workdir)
 
     def _drop_workspaces(self, emit):
         """A new configuration starts from nothing: the workflow's own
