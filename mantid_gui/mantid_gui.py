@@ -155,6 +155,8 @@ class ExportDialog(QtWidgets.QDialog):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    AUTO_PROPOSED = "auto (proposed by step 2)"
+
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
@@ -179,12 +181,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build(self):
         left = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(left)
-        convert = QtWidgets.QPushButton("McStas → NeXus converter…")
-        convert.setToolTip("opens the stage-1 converter (batch_convert.py) "
-                           "in its own window; it does not touch this "
-                           "window's workflow")
-        convert.clicked.connect(self._open_converter)
-        lay.addWidget(convert)
         lay.addWidget(QtWidgets.QLabel(
             "<b>Input NeXus files</b>  (raw data are read in place; tick V "
             "for vanadium)"))
@@ -203,19 +199,24 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(QtWidgets.QLabel("<b>Workflow options</b>"))
         form = QtWidgets.QFormLayout()
         s = engine_module.Settings()
-        self.f_cell = QtWidgets.QLineEdit("2.89060,9.80240,12.58040")
+        self.f_cell = QtWidgets.QLineEdit(s.cell)
+        self.f_cell.setPlaceholderText("auto (search for a cell)")
         self.f_centring = QtWidgets.QComboBox()
         self.f_centring.addItems(["P", "A", "B", "C", "I", "F", "Robv",
                                   "Rrev"])
-        self.f_centring.setCurrentText("C")
+        self.f_centring.setCurrentText(s.centring)
         self.f_t0 = QtWidgets.QLineEdit(s.t0)
         self.f_lam = QtWidgets.QLineEdit(s.lam)
         self.f_tth = QtWidgets.QLineEdit(s.two_theta_min)
+        self.f_t0.setPlaceholderText("auto (from the choppers)")
+        self.f_lam.setPlaceholderText(self.AUTO_PROPOSED)
+        self.f_tth.setPlaceholderText(self.AUTO_PROPOSED)
         self.f_unwrap = QtWidgets.QLineEdit(s.unwrap)
         self.f_norm = QtWidgets.QComboBox()
         self.f_norm.addItems(["depth", "groups"])
         self.f_idf = QtWidgets.QLineEdit("")
-        self.f_out = QtWidgets.QLineEdit("gui_run")
+        self.f_out = QtWidgets.QLineEdit("")
+        self.f_out.setPlaceholderText("gui_run")
         self.f_md = QtWidgets.QCheckBox("keep MD workspaces (Q-space cloud; "
                                         "needs memory)")
         self.f_md.setChecked(True)
@@ -223,7 +224,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.f_extra.setPlaceholderText("any other option, e.g. --ub-per-run")
         tips = {
             self.f_cell: "--cell a,b,c[,α,β,γ]; empty = search for a cell",
-            self.f_t0: "--t0 in µs", self.f_lam: "--lambda lo,hi; empty = "
+            self.f_t0: "--t0 in µs; empty = t0(λ) from the two pulse-"
+            "shaping choppers of each file (--t0 chopper)", self.f_lam: "--lambda lo,hi; empty = "
             "proposed by step 2", self.f_tth: "--two-theta-min; empty = "
             "proposed by step 2", self.f_unwrap: "--unwrap auto|ms; empty = off",
             self.f_idf: "--idf; empty = the geometry embedded in the files",
@@ -314,16 +316,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(main)
 
     # ----------------------------------------------------------- helpers --
-    def _open_converter(self):
-        # stage 1 lives in its own window and process; nothing is shared
-        # with the workflow loaded here (convert_window.py imports neither)
-        import convert_window
-        if getattr(self, "converter", None) is None:
-            self.converter = convert_window.ConvertWindow()
-        self.converter.show()
-        self.converter.raise_()
-        self.converter.activateWindow()
-
     def say(self, text):
         self.log.appendPlainText(text)
 
@@ -387,7 +379,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if not on:
             self._set_step_state()
 
+    def _show_proposed(self):
+        """Put what step 2 proposed into the placeholders of empty fields."""
+        shared = getattr(self.engine.mw, "SHARED", None) or {}
+        lam, cut = shared.get("lam"), shared.get("cut")
+        try:
+            lam_text = ("auto: %.3g,%.3g" % tuple(lam)) if lam is not None \
+                else self.AUTO_PROPOSED
+        except (TypeError, ValueError):
+            lam_text = self.AUTO_PROPOSED
+        try:
+            cut_text = ("auto: %.3g" % float(cut)) if cut is not None \
+                else self.AUTO_PROPOSED
+        except (TypeError, ValueError):
+            cut_text = self.AUTO_PROPOSED
+        self.f_lam.setPlaceholderText(lam_text)
+        self.f_tth.setPlaceholderText(cut_text)
+
     def _set_step_state(self):
+        self._show_proposed()
         done = self.engine.done if self.engine.mw else set()
         for name, b in self.step_buttons.items():
             b.setText(("✓ " if name in done else "   ")

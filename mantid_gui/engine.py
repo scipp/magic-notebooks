@@ -95,11 +95,13 @@ class Settings:
     def __init__(self):
         self.runs = []              # sample NeXus files
         self.vanadium = None        # the one file marked for normalisation
-        self.cell = ""              # "a,b,c[,al,be,ga]"
-        self.centring = "C"
-        self.t0 = "1715"
-        self.lam = "0.65,2.25"
-        self.two_theta_min = "20"
+        self.cell = ""              # "a,b,c[,al,be,ga]"; empty = search
+        self.centring = "P"         # the workflow's own default
+        # empty = let the workflow decide: t0 from the choppers (--t0 chopper),
+        # lambda band and 2theta cut proposed by step 2 from the data
+        self.t0 = ""
+        self.lam = ""
+        self.two_theta_min = ""
         self.unwrap = "auto"
         self.idf = ""
         self.norm_model = "depth"

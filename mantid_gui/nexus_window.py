@@ -15,9 +15,11 @@ Left, three tabs for the file selected in the list:
   Detectors     the events on the banks in 3D, by segment and TOF window;
   Monitors      the beam monitors' spectra and counts per frame.
 
-The reduction window (mantid_gui.MainWindow, unchanged) and the McStas -> NeXus
-converter (convert_window.py) open from the Windows menu. The viewer only
-reads files (h5py, read-only); it imports neither Mantid nor the workflow.
+The reduction window (mantid_gui.MainWindow) opens from the Windows menu.
+The NeXus files themselves are prepared in the McStas repository (magic,
+extra/mcstas_to_nexus, GUI tab "Export to NeXus" with "Adapt for Mantid"),
+not here. The viewer only reads files (h5py, read-only); it imports neither
+Mantid nor the workflow.
 """
 import os
 import sys
@@ -833,7 +835,6 @@ class NexusWindow(QtWidgets.QMainWindow):
         self.demo = demo
         self.workflow = workflow
         self.reduction = None
-        self.converter = None
         self.launch_directory = engine_module.normalize_workdir(os.getcwd())
         self.settings = QtCore.QSettings("MAGiC", "nexus_window")
         self.ui_settings = QtCore.QSettings("MAGiC", "mantid_gui")
@@ -902,8 +903,6 @@ class NexusWindow(QtWidgets.QMainWindow):
         w = bar.addMenu("&Windows")
         w.addAction("Data reduction (magic_workflow steps)…",
                     self.open_reduction, QtGui.QKeySequence("Ctrl+R"))
-        w.addAction("McStas → NeXus converter…", self.open_converter,
-                    QtGui.QKeySequence("Ctrl+M"))
         w.addSeparator()
         w.addAction("Send the files to the reduction window",
                     lambda: self.open_reduction(send=True))
@@ -999,20 +998,11 @@ class NexusWindow(QtWidgets.QMainWindow):
         self.reduction.raise_()
         self.reduction.activateWindow()
 
-    def open_converter(self):
-        import convert_window
-        if self.converter is None:
-            self.converter = convert_window.ConvertWindow()
-        self.converter.show()
-        self.converter.raise_()
-        self.converter.activateWindow()
-
     def closeEvent(self, event):
         self.viewer.close_file()
         self.settings.setValue("files", self.files.paths())
-        for w in (self.reduction, self.converter):
-            if w is not None:
-                w.close()
+        if self.reduction is not None:
+            self.reduction.close()
         super().closeEvent(event)
 
 

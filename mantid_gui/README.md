@@ -36,8 +36,7 @@ conda install -c conda-forge pyqt qtpy matplotlib
 
 `python3 mantid_gui/mantid_gui.py` (or `python3 mantid_gui/nexus_window.py`) now
 opens a NeXus file viewer as the main window. The reduction window described
-below opens from **Windows → Data reduction…** (Ctrl+R), the converter from
-**Windows → McStas → NeXus converter…** (Ctrl+M). Both behave as before.
+below opens from **Windows → Data reduction…** (Ctrl+R).
 `python3 mantid_gui/mantid_gui.py --reduction-only` starts the reduction window
 alone, as before; `--demo` and `--workflow` work as before (the reduction
 window is built when it is first opened).
@@ -86,55 +85,14 @@ window is built when it is first opened).
 - The viewer only reads (h5py, read-only); it imports neither Mantid nor
   `magic_workflow.py`. The old version is in `archive/magic_gui_before_nexus_viewer_2026-11-26/`.
 
-## McStas → NeXus window (stage 1)
+## Where the NeXus files come from
 
-**McStas → NeXus converter…** (top of the left panel) opens a separate window for
-`mantid_workflow/mcstas_to_nexus/batch_convert.py`. It can also be started on
-its own, without Mantid:
-
-```bash
-python3 mantid_gui/convert_window.py
-```
-
-It is independent of the reduction. `convert_window.py` imports neither the
-converter nor `magic_workflow.py`; it builds the converter's command line and
-runs it as a separate process. The only link to the reduction is the NeXus
-files it writes. The reduction window and the converter window can run at the
-same time.
-
-- **McStas files**: **Add files…** or **Add folder…** (all `*.h5` in it). All
-  of them are one batch: one instrument definition, run numbers in the order
-  of the sorted names. Convert each McStas detector model into its own output
-  folder, and do not mix a run of one model with the vanadium of the other.
-- **Options** are the converter's own: CODA template (the newest
-  `raw_data/coda/*.hdf` by default), output folder (`processed/nexus`), TOF
-  window (`22,92`), events per weight (`0.4`), detector model
-  (`auto|abslogger|analytical`), L1 (empty = the converter's default), first
-  run number, seed, skip files already converted, and **extra** for any other
-  option (`--poisson`, `--sample-name …`, `--omega …`).
-- **Python (scipp)**: the converter needs scipp, h5py and scipy, not Mantid. The
-  window can run in the Mantid environment and start the converter with the
-  scipp environment. **Find** tries this Python, then the conda/mamba
-  environments next to it (names with "scipp" first), and takes the first one
-  that imports all three. **…** picks one by hand.
-- **merge all files into one NeXus** (23 Nov 2026) adds `--merge NAME`: all
-  the McStas files of the list go into ONE file in the output folder, one
-  after the other on one pulse timeline; sample rotation, bank angles and spin
-  flipper go into their NXlogs with the time of each change. The runs must
-  have the same sample, choppers and instrument, else the converter refuses
-  and prints what differs. **merge: also allow** = `--merge-allow`. Preview
-  then shows the check and the timeline. See
-  `mantid_workflow/mcstas_to_nexus/README.md`.
-- **Preview (dry run)** runs `--dry-run`: the table of files, their detector
-  model and sample rotation. Nothing is written.
-- **▶ Convert** runs the conversion. The log streams the converter's output,
-  and the bar counts the files. **Stop** kills the process; the file being
-  written then is incomplete, and the log names it.
-- **Copy command line** puts the exact command on the clipboard, to run it in
-  a terminal instead.
-- The table at the bottom lists the `*.nxs` in the output folder.
-
-The fields are remembered between sessions (QSettings "MAGiC/convert_window").
+The McStas → NeXus converter is no longer part of this GUI (1 Dec 2026):
+preparing the files belongs to the simulation. It is in the McStas
+repository `magic`: `extra/mcstas_to_nexus/batch_convert.py`, in its Qt GUI
+the tab **Export to NeXus**. For this reduction tick **Adapt for Mantid**
+(`--mantid`), which embeds the instrument definition Mantid needs; without
+it the file is a plain CODA file for scipp.
 
 ## Use
 
@@ -146,6 +104,11 @@ The fields are remembered between sessions (QSettings "MAGiC/convert_window").
    hkl…** opens there by default. The other options are the workflow's
    command-line options:
    - cell, centring, t0, λ band, 2θ min, unwrap, norm model, IDF and output stem;
+     cell, t0, λ band and 2θ min start empty, so the workflow decides
+     (1 Dec 2026): t0(λ) from the pulse-shaping choppers of each file
+     (`--t0 chopper`), λ band and 2θ cut proposed by step 2 from the data
+     (the proposed values then show greyed in the empty fields), cell searched
+     for. Type a value only to override it;
    - **keep MD**;
    - **extra** for any other option, e.g. `--ub-per-run`, `--peak-sigmas 3,4` or `--gamma 60`.
 
@@ -185,7 +148,6 @@ The workflow's own files (`<stem>_<run>.csv`, `.int`, `_all.csv`) are written by
 - `nexus_geometry.py`: transformation chains, segments, events per voxel, monitors (h5py).
 - `view3d.py`: the 3D scene (pyqtgraph OpenGL, or matplotlib).
 - `mantid_gui.py`: the reduction window: file list, options, step buttons, tabs, log, export.
-- `convert_window.py`: the McStas → NeXus window; runs `batch_convert.py` as a process.
 - `engine.py`: imports the workflow and runs its steps, then reads what they left for the views.
 - `views.py`: the tabs (matplotlib inside Qt).
 - `hkl_export.py`: writes HKLF 2 and columns, reads the reference, computes R/corr.
