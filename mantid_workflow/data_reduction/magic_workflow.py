@@ -4223,7 +4223,7 @@ Several NeXus files at once; one normalisation file for all of them.
                        Mantid's own log; in Workbench only the script output.
   --help
 
-  a crystal simulated in three orientations (README_magic_workflow.md):
+  a crystal simulated in three orientations (README.md):
   python3 magic_workflow.py mysample_1.nxs mysample_2.nxs mysample_3.nxs \\
           --cell 2.89060,9.80240,12.58040 --centring C \\
           --t0 1715 --unwrap auto --lambda 0.65,2.25 --two-theta-min 20 \\
