@@ -1,3 +1,4 @@
 .ipy*
 __*
 *.pyc
+.DS_Store

@@ -46,7 +46,8 @@ import numpy as np
 from mantid.simpleapi import (
     LoadEventNexus, LoadInstrument, CropWorkspace, ChangeBinOffset,
     ConvertUnits, Rebin, SumSpectra, SetGoniometer, MaskDetectors,
-    PreprocessDetectorsToMD, RotateInstrumentComponent, DeleteWorkspace, mtd)
+    PreprocessDetectorsToMD, RotateInstrumentComponent, MoveInstrumentComponent,
+    DeleteWorkspace, mtd)
 # Everything else - ConvertToMD, FindPeaksMD, CentroidPeaksMD, BinMD,
 # IntegratePeaksMD, PredictPeaks, FilterPeaks, CombinePeaksWorkspaces, SetUB,
 # CloneWorkspace, Integration, SaveReflections - goes through call() below,
@@ -100,7 +101,30 @@ T0 = None                   # --t0, microseconds.  Left out, it is read from
                             # .xml carries 3000, the ESS long-pulse correction
                             # measured on Ge); 0 only if neither exists
 T0_SOURCE = ""              # where T0 came from, for the printed text
-BANK = "a"                  # --bank a|b: the ONE bank whose events go into
+T0_SLOPE = 0.0              # --t0-slope, us per Angstrom (12 Nov 2026): the
+                            # emission time t_emit = t0 + C lambda, as the
+                            # diamond calibration finds (C = -260.9 us/A).
+                            # lambda = h (t - t0 - C lambda) / m L gives
+                            # lambda = h (t - t0) / m (L + C h/m): the same as
+                            # moving the moderator by C h/m along the beam, so
+                            # it is applied that way, once per workspace after
+                            # loading, and every step (band, peak search, UB,
+                            # prediction, integration, vanadium) sees it.
+                            # 0 = unchanged behaviour.
+T0_MODE = "chopper"         # --t0 chopper (default, 13 Nov 2026): t0 + C lambda
+                            # computed per run from the pulse-shaping choppers
+                            # in the NeXus file (chopper_t0); --t0 X [--t0-slope
+                            # C] = "fixed", the diamond calibration as override
+T0_FALLBACK = (2095.8, -260.9)  # diamond calibration (12 Nov 2026), used when a
+                            # file has no usable pulse-shaping choppers
+MODERATOR_LAG = (667.0, -261.0)  # --moderator-lag A,B: lag = A + B lambda, us.
+                            # Default from the 14 Hz diamond calibration
+                            # (2095.8 - 260.9 lambda minus the pulse centre
+                            # 1428.5 us, 13 Nov 2026): a property of the
+                            # moderator, to be re-measured on real data.  At
+                            # 154 Hz the narrow PSC window fixes the time and
+                            # the lag drops out of t0
+BANK = "a"                 # --bank a|b: the ONE bank whose events go into
                             # Q space.  A and B are different detectors - B
                             # will sit behind a polarisation analyser - so
                             # their data are never mixed; the other bank is
@@ -139,6 +163,13 @@ UNWRAP = None               # --unwrap auto|MS: neutrons of the PREVIOUS pulse
                             # empty stretch of the recorded frame; a number is
                             # the split in ms.  Plan section 98.
 MAX_CELL_DRIFT = 0.03       # a per-run cell further than this is refused
+ONE_CRYSTAL = False         # --one-crystal (26 Nov 2026): every run is the same
+                            # crystal with the goniometer applied, so a run
+                            # that indexes weakly (< 10 x chance) takes the
+                            # orientation of the best run as it is, without
+                            # the 'must index better' test of section 126.
+                            # Meant for the segments of one merged file: at
+                            # bank angles 60/110 the own search fails
 UB_PER_RUN = True           # --ub-per-run / --common-ub: as sx_magic, refine UB of each run on
                             # its centroided predictions, predict again and
                             # centroid again before integrating
@@ -168,6 +199,11 @@ BANK_A_SHAPE = (120, 128, 32)   # voxels along a row (pairs), rows, depth levels
 BIG_MB = 2000               # a workspace this size is dropped unless kept
 MAX_MASK = 0.25             # an angular mask may not eat more than this
 MAX_NODES_PER_PEAK = 50     # a lattice denser than this is refused
+CELL_ERROR = 0.2            # --cell-error: the largest scalar error a cell
+                            # of ShowPossibleCells may have to be listed
+CELLS_SHOWN = 12            # how many of them are printed
+POINT_GROUP = None          # --point-group, e.g. mmm; else from the cell
+COMPLETENESS_SHELLS = 5     # shells of equal width in 1/d^2
 
 PREFIX = "wf"
 _FRAME_US = 1.0e6/14.0      # the ESS repetition rate
@@ -485,6 +521,181 @@ def each_run():
         yield tag_of(path), path, RUN.setdefault(tag_of(path), {"path": path})
 
 
+# ------------------------------------------------------- merged files --
+# 23 Nov 2026: batch_convert.py --merge writes several McStas runs into ONE
+# NeXus file, one after the other on one pulse timeline; what changed between
+# them is in the CODA NXlogs (time of the change, value).  Every event has the
+# time of its pulse, so the log value that holds at that time is the setting
+# the event was measured with.  A file whose logs change is therefore cut into
+# SEGMENTS of constant settings (omega, bank angles, spin flipper), and every
+# segment is reduced as a run of its own - the chain below never sees the
+# difference.  The spin flipper changes no geometry: it is carried as a label
+# (the segment table), so I(flip 0) and I(flip 1) can be compared per
+# reflection afterwards.
+SEGMENT_LOGS = (("omega", "entry/instrument/sample_stick_rotation/value"),
+                ("a", "entry/instrument/detector_a_rotation/value"),
+                ("b", "entry/instrument/detector_b_rotation/value"),
+                ("flip", "entry/instrument/spin_flipper/rf_power"))
+SEGMENTS = {}               # virtual run path -> its segment of a merged file
+
+
+def _log_table(handle, path):
+    """(times ns, values) of an NXlog, or None."""
+    if path not in handle or "time" not in handle[path] \
+            or "value" not in handle[path]:
+        return None
+    times = np.atleast_1d(np.asarray(handle[path]["time"][()], dtype=np.int64))
+    values = np.atleast_1d(np.asarray(handle[path]["value"][()], dtype=float))
+    n = min(times.size, values.size)
+    if not n:
+        return None
+    order = np.argsort(times[:n], kind="stable")
+    return times[:n][order], values[:n][order]
+
+
+def _iso(ns):
+    return str(np.datetime64(int(ns), "ns"))
+
+
+def segments_of(path):
+    """The segments of constant settings of a merged file, or None.
+
+    None when no log of SEGMENT_LOGS has more than one value (an ordinary
+    file).  Each segment: start_ns, stop_ns (pulse times), the value of
+    every log at the start (the last change at or before it; before the
+    first change, the first value) and its index.
+    """
+    try:
+        import h5py
+    except ImportError:
+        return None
+    with h5py.File(path, "r") as handle:
+        tables = {key: _log_table(handle, log) for key, log in SEGMENT_LOGS}
+        if not any(t is not None and np.unique(t[1]).size > 1
+                   for t in tables.values()):
+            return None
+        pulses = None
+        for name, obj in handle["entry"].items():
+            if name.endswith("_event_data") and "event_time_zero" in obj:
+                etz = obj["event_time_zero"]
+                if etz.shape[0]:
+                    first, last = int(etz[0]), int(etz[-1])
+                    pulses = (first, last) if pulses is None else \
+                        (min(pulses[0], first), max(pulses[1], last))
+        if pulses is None:              # not run through make_mantid_file
+            for letter in "ab":
+                group = "entry/instrument/magic_detector_%s/data" % letter
+                if group in handle and "event_time_zero" in handle[group]:
+                    etz = handle[group]["event_time_zero"]
+                    if etz.shape[0]:
+                        first, last = int(etz[0]), int(etz[-1])
+                        pulses = (first, last) if pulses is None else \
+                            (min(pulses[0], first), max(pulses[1], last))
+    if pulses is None:
+        return None
+    begin, end = pulses[0], pulses[1] + int(round(_FRAME_US*1e3))
+    edges = {begin}
+    for table in tables.values():
+        if table is not None:
+            edges.update(int(t) for t in table[0] if begin < t < end)
+    edges = sorted(edges) + [end]
+    segments = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        values = {}
+        for key, table in tables.items():
+            if table is None:
+                values[key] = None
+                continue
+            i = np.searchsorted(table[0], lo, side="right") - 1
+            values[key] = float(table[1][max(i, 0)])
+        if segments and all(segments[-1][k] == values[k] for k in values):
+            segments[-1]["stop_ns"] = hi          # nothing changed: extend
+            continue
+        values.update(start_ns=lo, stop_ns=hi)
+        segments.append(values)
+    for k, s in enumerate(segments):
+        s["index"] = k
+    return segments
+
+
+def expand_merged(files):
+    """Replace every merged file by its segments, each a run of its own.
+
+    A segment is named <stem>_sNN<ext> (a path that does not exist: it only
+    gives the run its tag); real_path() takes it back to the file.  The table
+    of segments is printed and written to <out>_segments.csv.
+    """
+    runs, rows = [], []
+    for path in files:
+        segments = segments_of(path)
+        if not segments:
+            runs.append(path)
+            continue
+        stem, ext = os.path.splitext(path)
+        say("merged file: %s holds %d segments of constant settings"
+            % (path, len(segments)))
+        say("   %-4s %-11s %-11s %9s %9s %9s %5s"
+            % ("seg", "from (s)", "to (s)", "omega", "bank A", "bank B",
+               "flip"))
+        begin = segments[0]["start_ns"]
+        for s in segments:
+            virtual = "%s_s%02d%s" % (stem, s["index"], ext)
+            s["path"] = path
+            SEGMENTS[virtual] = s
+            runs.append(virtual)
+            fmt = lambda v: "%9s" % "-" if v is None else "%9.3f" % v  # noqa
+            say("   %-4d %-11.3f %-11.3f %s %s %s %5s"
+                % (s["index"], (s["start_ns"] - begin)*1e-9,
+                   (s["stop_ns"] - begin)*1e-9, fmt(s["omega"]), fmt(s["a"]),
+                   fmt(s["b"]), "-" if s["flip"] is None
+                   else "%d" % int(s["flip"])))
+            rows.append((tag_of(virtual), path, s))
+    if rows:
+        name = "%s_segments.csv" % OUTPUT
+        with open(name, "w") as handle:
+            handle.write("run,file,segment,start_time,stop_time,omega,"
+                         "bank_a,bank_b,flip\n")
+            for tag, path, s in rows:
+                handle.write("%s,%s,%d,%s,%s,%s,%s,%s,%s\n" % (
+                    tag, os.path.basename(path), s["index"],
+                    _iso(s["start_ns"]), _iso(s["stop_ns"]),
+                    *("" if s[k] is None else "%g" % s[k]
+                      for k in ("omega", "a", "b", "flip"))))
+        say("   segment table (run -> settings, spin flipper): %s" % name)
+        say("   the first pulse after each change is left out: its slow "
+            "neutrons left the moderator before the change")
+    return runs
+
+
+def real_path(path):
+    """The NeXus file a run lives in (a segment -> its merged file)."""
+    return SEGMENTS[path]["path"] if path in SEGMENTS else path
+
+
+def _load_segment(tag, path, name):
+    """Load one segment of a merged file into `name` (FilterByTime)."""
+    seg = SEGMENTS[path]
+    whole = "%s_whole_%s" % (PREFIX, tag_of(seg["path"]))
+    if whole not in mtd:
+        LoadEventNexus(Filename=seg["path"], OutputWorkspace=whole,
+                       LoadMonitors=False)
+    period = int(round(_FRAME_US*1e3))
+    # half a pulse of margin on both sides; after a change the first pulse
+    # is skipped, its slow neutrons belong to the settings before it
+    start = seg["start_ns"] - period//2 + (period if seg["index"] else 0)
+    stop = seg["stop_ns"] - period//2
+    call("FilterByTime", InputWorkspace=whole, OutputWorkspace=name,
+         AbsoluteStartTime=_iso(start), AbsoluteStopTime=_iso(stop))
+    say("   %-14s segment %d of %s: %s .. %s, %d of %d events"
+        % (tag, seg["index"], os.path.basename(seg["path"]), _iso(start),
+           _iso(stop), mtd[name].getNumberEvents(),
+           mtd[whole].getNumberEvents()))
+    left = [p for p in SEGMENTS if SEGMENTS[p]["path"] == seg["path"]
+            and ws(tag_of(p), "raw") not in mtd]
+    if not left:
+        DeleteWorkspace(whole)          # every segment of the file is cut
+
+
 # ------------------------------------------------------------------ load --
 def read_bank_angles(path):
     """The angles the movable banks stood at, from the NeXus file itself.
@@ -504,8 +715,14 @@ def read_bank_angles(path):
 
             def visit(name, obj):
                 low = name.lower()
+                # idle_flag (1 = motor at rest) and target_value are the
+                # motor's other channels in a CODA NXpositioner, not the
+                # angle: the 00028891 file has them for the banks too, and
+                # idle_flag/value = 1 was read as "bank at 1 deg".
+                motor_channel = "idle_flag" in low or "target_value" in low
                 for letter in ("a", "b"):
-                    if "detector_%s_rotation" % letter in low:
+                    if "detector_%s_rotation" % letter in low \
+                            and not motor_channel:
                         wanted.setdefault(letter, []).append((name, obj))
                 # the goniometer angle, where a CODA file keeps it:
                 # sample_stick_rotation/value/value (an NXlog inside the
@@ -688,14 +905,219 @@ def unwrap_frames(tag, name):
            "   WARNING: %d events before, %d after" % (before, after)))
 
 
+_PULSE_US = 2857.0          # ESS pulse length
+_US_PER_M_A = 1.0e6/3956.034   # flight time per metre per Angstrom, us
+_CHOPPER_LAMBDA = (0.3, 3.0, 0.005)   # grid of chopper_t0, A
+
+
+def _read_disk(handle, name):
+    """One NXdisk_chopper of the file as a dict, or (None, why)."""
+    path = None
+    for entry in handle:
+        if "instrument" in handle[entry] and \
+                name in handle[entry]["instrument"]:
+            path = "%s/instrument/%s" % (entry, name)
+            break
+    if path is None:
+        return None, "no %s in the file" % name
+    group = handle[path]
+
+    def log(key):
+        if key not in group:
+            return None
+        node = group[key]
+        node = node["value"] if hasattr(node, "keys") and "value" in node \
+            else node
+        values = np.atleast_1d(np.asarray(node[()], dtype=float))
+        values = values[np.isfinite(values)]
+        return values if values.size else None
+    speed = log("rotation_speed")
+    if speed is None:
+        speed = log("rotation_speed_setpoint")
+    delay = log("delay")
+    edges = log("slit_edges")
+    distance = log("transformations/distance")
+    missing = [k for k, v in (("rotation_speed", speed), ("delay", delay),
+                              ("slit_edges", edges),
+                              ("transformations/distance", distance))
+               if v is None]
+    if missing:
+        return None, "%s has no %s" % (name, ", ".join(missing))
+    nu = abs(float(np.mean(speed)))
+    slits = [(0.5*(edges[i] + edges[i + 1]), edges[i + 1] - edges[i])
+             for i in range(0, edges.size - 1, 2)]
+    return dict(name=name, nu=nu, speed=float(np.mean(speed)),
+                delay_us=float(delay[-1])*1e-3, slits=slits,
+                distance=float(distance[0])), None
+
+
+def chopper_t0(path, band=None):
+    """t0(lambda) of one run from its two pulse-shaping choppers.
+
+    Emission time s uniform over the ESS pulse [0, 2857 us], plus the
+    moderator lag A + B lambda (--moderator-lag).  A neutron of wavelength
+    lambda passes disk i at s + lag + L_i lambda 252.778 us and gets through
+    if, at BOTH disks, that time lies in one of the slit windows: slit j is
+    centred on the beam at delay + c_j/(360 |nu|) (c_j = the centre of its
+    slit_edges, the converter's convention), half-width w_j/(2 360 |nu|),
+    periodic in 1/|nu|.  t0(lambda) = mean of s + lag over what gets
+    through.  A straight line a + b lambda is fitted over the band (given,
+    else where anything gets through), weighted by the transmitted fraction.
+    Returns a dict, or (None, why) for a fallback.
+    """
+    try:
+        import h5py
+    except ImportError:
+        return None, "h5py is not available"
+    disks = []
+    try:
+        with h5py.File(path, "r") as handle:
+            for name in ("pulse_shape_chopper_1", "pulse_shape_chopper_2"):
+                disk, why = _read_disk(handle, name)
+                if disk is None:
+                    return None, why
+                disks.append(disk)
+    except (OSError, KeyError, ValueError) as trouble:
+        return None, "the file could not be read (%s)" % trouble
+    parked = [d["name"] for d in disks if d["nu"] < 0.5]
+    if parked:
+        return None, "%s parked (speed %s Hz)" % (
+            " and ".join(parked),
+            ", ".join("%.2f" % d["speed"] for d in disks))
+    lo, hi, step = _CHOPPER_LAMBDA
+    lam = np.arange(lo, hi + 0.5*step, step)
+    s = np.linspace(0.0, _PULSE_US, 2858)
+    lag = MODERATOR_LAG[0] + MODERATOR_LAG[1]*lam
+    emitted = s[None, :] + lag[:, None]                       # (lambda, s)
+    through = np.ones(emitted.shape, dtype=bool)
+    for disk in disks:
+        period = 1.0e6/disk["nu"]
+        t = emitted + disk["distance"]*lam[:, None]*_US_PER_M_A
+        open_ = np.zeros(emitted.shape, dtype=bool)
+        for centre, width in disk["slits"]:
+            middle = disk["delay_us"] + centre/(360.0*disk["nu"])*1e6
+            half = width/(2.0*360.0*disk["nu"])*1e6
+            off = (t - middle + 0.5*period) % period - 0.5*period
+            open_ |= np.abs(off) <= half
+        through &= open_
+    fraction = through.mean(axis=1)
+    count = through.sum(axis=1)
+    t0 = np.where(count > 0, (emitted*through).sum(axis=1)/np.maximum(count, 1),
+                  np.nan)
+    passing = fraction > 0
+    if not passing.any():
+        return None, "the two disks have no common opening for 0.3 .. 3 A"
+    use = passing.copy()
+    if band is not None:
+        use &= (lam >= band[0]) & (lam <= band[1])
+    if use.sum() < 2:
+        return None, "nothing gets through in the band %.3f .. %.3f A" % band
+    weight = fraction[use]
+    b, a = np.polyfit(lam[use], t0[use], 1, w=np.sqrt(weight))
+    residual = t0[use] - (a + b*lam[use])
+    return dict(a=float(a), b=float(b), disks=disks,
+                residual=float(np.abs(residual).max()),
+                passing=(float(lam[passing].min()), float(lam[passing].max())),
+                fit=(float(lam[use].min()), float(lam[use].max())),
+                lam=lam, t0=t0, fraction=fraction)
+
+
+def t0_for(path, label, band=None, quiet=False):
+    """(t0, slope) for one file: --t0 X [--t0-slope C], or from its choppers.
+
+    band: the lambda band to fit over (default --lambda; at load without
+    --lambda, where anything gets through - step_propose refits over the
+    band it chooses).  quiet: only the t0 line, not the chopper values.
+    """
+    if T0_MODE != "chopper":
+        return float(T0 or 0.0), float(T0_SLOPE)
+    found = chopper_t0(path, band or LAMBDA_BAND)
+    if isinstance(found, tuple):
+        why = found[1]
+        say("   %-14s t0 from chopper: NOT possible (%s) - falling back to the"
+            " diamond calibration t0 = %.1f + %.1f us/A x lambda"
+            % (label, why, T0_FALLBACK[0], T0_FALLBACK[1]))
+        return T0_FALLBACK
+    for disk in ([] if quiet else found["disks"]):
+        say("   %-14s chopper %-22s %+8.2f Hz  delay %10.3f us  L %.6f m  "
+            "slits %s" % (label, disk["name"], disk["speed"], disk["delay_us"],
+                          disk["distance"], " ".join(
+                              "%.1f/%.1f" % s for s in disk["slits"])))
+    say("   %-14s t0 from chopper: t0 = %.1f + %.1f us/A x lambda  (fit over "
+        "%.3f .. %.3f A, max residual %.1f us; transmission > 0 for %.3f .. "
+        "%.3f A; moderator lag %g + %g lambda us)"
+        % (label, found["a"], found["b"], found["fit"][0], found["fit"][1],
+           found["residual"], found["passing"][0], found["passing"][1],
+           MODERATOR_LAG[0], MODERATOR_LAG[1]))
+    return found["a"], found["b"]
+
+
+def refit_t0(band):
+    """Chopper mode without --lambda: fit t0(lambda) again over the band
+    chosen by propose (the load fit used every lambda that gets through).
+    The change of slope moves the effective source once more; the band
+    itself was found with the first fit, and the difference is a few us."""
+    say()
+    say("   t0 from chopper, fitted again over the band %.3f .. %.3f A:"
+        % tuple(band))
+    for tag, path, state in each_run():
+        a, b = t0_for(real_path(path), tag, band=band, quiet=True)
+        delta = b - state.get("t0_slope", 0.0)
+        if delta:
+            apply_t0_slope(state["raw"], "%s refit" % tag, delta)
+            instrument = mtd[state["raw"]].getInstrument()
+            state["l1"] = float(instrument.getSource().getDistance(
+                instrument.getSample()))
+        state["t0"], state["t0_slope"] = a, b
+
+
+def run_t0(state):
+    """The constant part of t0 for one run (chopper or --t0)."""
+    if "t0" in state:
+        return float(state["t0"])
+    return float(T0 or 0.0)
+
+
+def apply_t0_slope(name, label, slope=None):
+    """--t0-slope: move the moderator by C h/m along the beam (see T0_SLOPE)."""
+    slope = T0_SLOPE if slope is None else slope
+    if not slope:
+        return
+    instrument = mtd[name].getInstrument()
+    source = instrument.getSource()
+    before = float(source.getDistance(instrument.getSample()))
+    shift = float(slope)*_CONVERT               # metres, < 0 for C < 0
+    beam = source.getPos() - instrument.getSample().getPos()
+    norm = beam.norm()
+    MoveInstrumentComponent(Workspace=name, ComponentName=source.getFullName(),
+                            X=beam.X()/norm*shift, Y=beam.Y()/norm*shift,
+                            Z=beam.Z()/norm*shift, RelativePosition=True)
+    after = float(mtd[name].getInstrument().getSource().getDistance(
+        mtd[name].getInstrument().getSample()))
+    say("   %-14s t0 + %.1f us/A x lambda: effective L1 %.4f -> %.4f m"
+        % (label, slope, before, after))
+
+
 def _load_one(tag, path, state):
     name = ws(tag, "raw")
-    LoadEventNexus(Filename=path, OutputWorkspace=name, LoadMonitors=False)
+    if path in SEGMENTS:                # a segment of a merged file
+        _load_segment(tag, path, name)
+    else:
+        LoadEventNexus(Filename=path, OutputWorkspace=name, LoadMonitors=False)
     unwrap_frames(tag, name)
     data = mtd[name]
     if IDF:
         LoadInstrument(Workspace=name, Filename=IDF, RewriteSpectraMap=False)
-    measured, trouble = read_bank_angles(path)
+    state["t0"], state["t0_slope"] = t0_for(real_path(path), tag)
+    apply_t0_slope(name, tag, state["t0_slope"])
+    if path in SEGMENTS:
+        seg = SEGMENTS[path]
+        measured = {k: seg[k] for k in ("omega", "a", "b")
+                    if seg[k] is not None}
+        trouble = ""
+        state["flip"] = seg["flip"]
+    else:
+        measured, trouble = read_bank_angles(path)
     state["omega"] = measured.pop("omega", None)
     state["measured_angles"] = measured
     state["angle_note"] = trouble
@@ -767,7 +1189,7 @@ def _load_one(tag, path, state):
         say("   %-14s WARNING: bank %s holds no events in this run"
             % ("", BANK.upper()))
     global T0, T0_SOURCE
-    if T0 is None:
+    if T0 is None and T0_MODE != "chopper":
         try:
             found = data.getInstrument().getNumberParameter("t0")
         except Exception:
@@ -853,7 +1275,8 @@ def _propose_one(tag, state):
     t_lo, t_hi = float(middle[first]), float(middle[last])
     low = state["l1"] + state["l2"].min()
     high = state["l1"] + state["l2"].max()
-    lam = (_CONVERT*(t_lo - T0)/low, _CONVERT*(t_hi - T0)/high)
+    t0 = run_t0(state)
+    lam = (_CONVERT*(t_lo - t0)/low, _CONVERT*(t_hi - t0)/high)
     flat = ws(tag, "counts")
     call("Integration", InputWorkspace=name, OutputWorkspace=flat)
     per = np.array(mtd[flat].extractY()).ravel()[bank_rows(state)]
@@ -954,6 +1377,8 @@ def step_propose():
         say("   no angular mask.  If the peak search finds nothing but noise")
         say("   near |Q| = 0, set --two-theta-min by hand from the profile")
         say("   above.")
+    if T0_MODE == "chopper" and not LAMBDA_BAND:
+        refit_t0(common)
     SHARED["lam"] = common
     SHARED["cut"] = cut
     say()
@@ -983,9 +1408,9 @@ def _prepare_one(tag, state, lam, cut, quiet=False):
         CropWorkspace(InputWorkspace=state["raw"], OutputWorkspace=name,
                       XMin=state["t_window"][0], XMax=state["t_window"][1])
         before = mtd[name].getNumberEvents()
-        if T0:
+        if run_t0(state):
             ChangeBinOffset(InputWorkspace=name, OutputWorkspace=name,
-                            Offset=-float(T0))
+                            Offset=-float(run_t0(state)))
         ConvertUnits(InputWorkspace=name, OutputWorkspace=name,
                      Target="Wavelength", EMode="Elastic")
         CropWorkspace(InputWorkspace=name, OutputWorkspace=name,
@@ -1035,6 +1460,13 @@ def _build_md(tag, state, lam):
          % (tag, box, reach, lam[0]))
     call("ConvertToMD", InputWorkspace=state["data"], OutputWorkspace=md,
          QDimensions="Q3D", dEAnalysisMode="Elastic", Q3DFrames="Q_sample",
+         # 27 Nov 2026: "-" = recompute the detector table for every run.
+         # The default keeps a table named PreprocessedDetectorsWS and REUSES
+         # it for any workspace with the same number of detectors, so every
+         # run got the detector positions of the first one: runs with the
+         # bank at another angle (merged segments at 60/110 deg) went into
+         # Q space with the bank at 10 deg and nothing indexed or integrated
+         PreprocDetectorsWS="-",
          MinValues=[-box, -box, -box], MaxValues=[box, box, box],
          SplitInto=5, SplitThreshold=200, MaxRecursionDepth=7,
          OverwriteExisting=True)
@@ -1665,7 +2097,9 @@ def refine_rotation(q, hkl, cell, good):
     Weighted so that the transverse offset, which is the accurate coordinate,
     decides: each matched peak is weighted by 1/sigma_t^2.
     """
-    if good.sum() < 4:
+    # 26 Nov 2026: a run without peaks (count_indexed gives good = None)
+    # crashed step 6 when it borrowed another run's orientation
+    if good is None or good.sum() < 4:
         return None
     basis = cell_to_basis(cell)
     target = q[good]
@@ -1794,11 +2228,86 @@ def _orientation(tag, state, cell, budget=40000):
     say("   %-14s %d trials, %d refinement rounds; residuals %.2f sigma along"
         % ("", trials, INDEX_ROUNDS, float(np.sqrt(np.mean(radial**2)))))
     say("   %-14s Q, %.2f across" % ("", float(np.sqrt(np.mean(across**2)))))
+    state["index_ratio"] = score/max(chance, 1e-9)
     if score/max(chance, 1e-9) < 5.0:
         say("   %-14s WARNING: barely above chance.  These assignments are not"
             % "")
         say("   %-14s worth refining a cell on." % "")
     return matrix
+
+
+def _orientation_from_other_runs(tag, state, cell, donors):
+    """Section 126: borrow the orientation of a run that indexed.
+
+    The peaks are in the SAMPLE frame (the goniometer is applied before
+    ConvertToMD), so every run of one crystal has the same U.  A run whose own
+    pair search failed - at a high bank angle there are no peaks below
+    |Q| ~ 4 to seed it (da_gamma 60: omega 20 and 90) - is given the U of the
+    runs that indexed, and the rotation is refined on its own peaks.  Taken
+    only if it indexes clearly better than the run's own search; without a
+    goniometer log the borrowed U does not fit and nothing changes.
+    """
+    q = state["q"]
+    # 26 Nov 2026: a run with no (or almost no) peaks has nothing to refine
+    # a borrowed orientation on; it crashed here (q empty, shape (0,))
+    if q is None or np.asarray(q).ndim != 2 or len(q) < 3:
+        return False
+    own = state.get("index_ratio", 0.0)
+    best = None
+    for donor_tag, matrix in donors:
+        score, hkl, good = count_indexed(q, matrix)
+        if best is None or score > best[0]:
+            best = (score, matrix, donor_tag)
+    if best is None:
+        return False
+    matrix = best[1]
+    for _ in range(INDEX_ROUNDS):
+        score, hkl, good = count_indexed(q, matrix)
+        better = refine_rotation(q, hkl, cell, good)
+        if better is None:
+            break
+        if count_indexed(q, better)[0] >= score:
+            matrix = better
+        else:
+            break
+    score, hkl, good = count_indexed(q, matrix)
+    chance = _chance(q, matrix)
+    ratio = score/max(chance, 1e-9)
+    if ratio < 5.0 or ratio <= own:
+        say("   %-14s the orientation of %s does not help either (%d indexed,"
+            " %.0f x chance)" % (tag, best[2], score, ratio))
+        return False
+    state.update(basis=matrix, hkl=hkl, good=good, free_cell=list(cell),
+                 ub=matrix, index_ratio=ratio)
+    say("   %-14s taken from %s (same crystal, goniometer applied) and refined:"
+        % (tag, best[2]))
+    say("   %-14s %3d of %3d peaks, %.1f by chance (%4.0f x)"
+        % ("", score, len(q), chance, ratio))
+    return True
+
+
+def _one_crystal(donors):
+    """--one-crystal: the best run's orientation for every weak run."""
+    best_tag, best = max(((tag, matrix) for tag, matrix in donors),
+                         key=lambda d: RUN[d[0]].get("index_ratio", 0.0))
+    say()
+    say("   --one-crystal: one crystal, goniometer applied, so the runs below")
+    say("   10 x chance take the orientation of %s as it is:" % best_tag)
+    for tag, _, state in each_run():
+        if tag == best_tag or state.get("index_ratio", 0.0) >= 10.0:
+            continue
+        q = state.get("q")
+        if q is not None and np.asarray(q).ndim == 2 and len(q):
+            score, hkl, good = count_indexed(q, best)
+            ratio = score/max(_chance(q, best), 1e-9)
+        else:
+            score, hkl, good, ratio = 0, np.zeros((0, 3), dtype=int), \
+                np.zeros(0, dtype=bool), 0.0
+        state.update(basis=best, ub=best, hkl=hkl, good=good,
+                     free_cell=list(CELL), index_ratio=ratio,
+                     one_crystal=best_tag)
+        say("   %-14s %3d of %3d peaks on it (%.0f x chance)"
+            % (tag, score, 0 if q is None else len(q), ratio))
 
 
 def _two_vector_rotation(g1, g2, q1, q2):
@@ -1914,6 +2423,21 @@ def step_index():
         for tag, _, state in each_run():
             if state.get("q") is not None:
                 _orientation(tag, state, CELL)
+        donors = [(tag, state["basis"]) for tag, _, state in each_run()
+                  if state.get("basis") is not None
+                  and state.get("index_ratio", 0.0) >= 10.0]
+        failed = [(tag, state) for tag, _, state in each_run()
+                  if state.get("q") is not None
+                  and state.get("index_ratio", 0.0) < 5.0]
+        if failed and donors:
+            say()
+            say("   runs that did not index on their own get the orientation of"
+                " those that did:")
+            for tag, state in failed:
+                _orientation_from_other_runs(tag, state, CELL, donors)
+        if ONE_CRYSTAL and donors:
+            _one_crystal(donors)
+        report_possible_cells()
         return [CELL]
     say("   the measured Q of a Bragg peak IS a reciprocal lattice vector, so")
     say("   the job is to find the lattice holding the brightest ones.  The")
@@ -1932,7 +2456,168 @@ def step_index():
     for tag, _, state in each_run():
         if state.get("q") is not None:
             _lattice_of(tag, state)
+    report_possible_cells()
     return [state.get("free_cell") for _, _, state in each_run()]
+
+
+# ------------------------------------------ possible cells (23 Nov 2026) --
+# After NeuXtalViz (ORNL, UB tools): the lattice found here is handed to
+# Mantid's ShowPossibleCells, which lists every conventional cell (Bravais
+# lattice + centring) that lattice can be read as, with the scalar error of
+# each.  It is an independent check of the cell search above and of a --cell
+# given by hand: the given cell should come out with an error near zero.
+def reduced_direct(basis):
+    """The same lattice on a reduced direct cell, as a reciprocal basis with
+    2 pi (columns a*, b*, c*).
+
+    ShowPossibleCells reads the UB as a Niggli cell.  Here: the three
+    shortest independent direct vectors (a Buerger cell; in three dimensions
+    the successive minima are a basis), ordered a <= b <= c, signs chosen so
+    the three angles are all below 90 or all at or above 90 - the two Niggli
+    types - and the triple kept right-handed."""
+    direct = reduce_basis(np.linalg.inv(basis/(2*np.pi)).T)
+    span = np.arange(-2, 3)
+    combos = np.array(np.meshgrid(span, span, span, indexing="ij")
+                      ).reshape(3, -1).T
+    combos = combos[np.abs(combos).sum(axis=1) > 0]
+    vectors = (direct @ combos.T).T
+    order = np.argsort(np.round(np.linalg.norm(vectors, axis=1), 9),
+                       kind="stable")
+    chosen = []
+    for i in order:
+        trial = chosen + [vectors[i]]
+        if len(trial) == 2 and np.linalg.norm(np.cross(*trial)) < \
+                1e-6*np.linalg.norm(trial[0])*np.linalg.norm(trial[1]):
+            continue
+        if len(trial) == 3 and abs(np.linalg.det(np.array(trial))) < \
+                1e-6*np.prod([np.linalg.norm(t) for t in trial]):
+            continue
+        chosen = trial
+        if len(chosen) == 3:
+            break
+    new = np.array(chosen).T
+    if abs(abs(np.linalg.det(new)) - abs(np.linalg.det(direct))) > \
+            1e-6*abs(np.linalg.det(direct)):
+        new = direct                    # not a basis of the same lattice
+    if np.linalg.det(new) < 0:
+        new = -new
+    best = None
+    for flips in ((1, 1, 1), (-1, -1, 1), (-1, 1, -1), (1, -1, -1)):
+        trial = new*np.array(flips, dtype=float)
+        a, b, c = (trial[:, i] for i in range(3))
+        cosines = np.array([b @ c/np.linalg.norm(b)/np.linalg.norm(c),
+                            a @ c/np.linalg.norm(a)/np.linalg.norm(c),
+                            a @ b/np.linalg.norm(a)/np.linalg.norm(b)])
+        if (cosines > 1e-9).all() or (cosines < 1e-9).all():
+            best = trial
+            break
+    new = new if best is None else best
+    return 2*np.pi*np.linalg.inv(new).T
+
+
+def _cell_matches(one, other, length_tol=0.01, angle_tol=0.5):
+    """The same cell up to a permutation of the axes."""
+    if not other:
+        return False
+    for perm in itertools.permutations(range(3)):
+        lengths = [one[i] for i in perm]
+        angles = [one[3 + i] for i in perm]
+        if all(abs(x - y) <= length_tol*y for x, y in zip(lengths, other[:3])) \
+                and all(min(abs(x - y), abs(180 - x - y)) <= angle_tol
+                        for x, y in zip(angles, other[3:])):
+            return True
+    return False
+
+
+def possible_cells(tag, state):
+    """ShowPossibleCells on the lattice of one run; the list, best first."""
+    import json
+    basis = state.get("ub")
+    if basis is None:
+        basis = state.get("basis")
+    if basis is None:
+        return None
+    reduced = reduced_direct(basis)
+    name = ws(tag, "cells")
+    call("CreatePeaksWorkspace", OutputWorkspace=name, NumberOfPeaks=0)
+    call("SetUB", Workspace=name,
+         UB=[float(v) for v in (reduced/(2*np.pi)).ravel()])
+    algorithm = AlgorithmManager.create("ShowPossibleCells")
+    algorithm.initialize()
+    algorithm.setProperty("PeaksWorkspace", name)
+    algorithm.setProperty("MaxScalarError", float(CELL_ERROR))
+    algorithm.setProperty("AllowPermutations", True)
+    algorithm.setProperty("BestOnly", False)
+    algorithm.execute()
+    found = []
+    for text in algorithm.getProperty("Cells").value:
+        cell = json.loads(text)
+        params = [float(cell[k]) for k in ("a", "b", "c", "alpha", "beta",
+                                            "gamma")]
+        found.append(dict(form=int(cell.get("FormNumber", 0)),
+                          error=float(cell.get("Error", 0.0)),
+                          lattice=str(cell.get("CellType", "")),
+                          centring=str(cell.get("Centering", "")),
+                          cell=params,
+                          volume=float(cell.get("volume", float("nan"))),
+                          given=_cell_matches(params, CELL)))
+    DeleteWorkspace(name)
+    # highest symmetry first: every one listed is within CELL_ERROR, and the
+    # cell to take is the most symmetric one the lattice allows
+    found.sort(key=lambda c: (-_LATTICE_RANK.get(c["lattice"].lower(), 0),
+                              c["error"]))
+    return found
+
+
+_LATTICE_RANK = {"triclinic": 0, "monoclinic": 1, "orthorhombic": 2,
+                 "tetragonal": 3, "rhombohedral": 4, "hexagonal": 5,
+                 "cubic": 6}
+
+
+def report_possible_cells():
+    """The list for the run indexed best (step 6), printed and kept in
+    SHARED['possible_cells'] for the GUI."""
+    have = [(state.get("index_ratio", 0.0), tag, state)
+            for tag, _, state in each_run()
+            if state.get("basis") is not None]
+    if not have:
+        return None
+    _, tag, state = max(have, key=lambda item: item[0])
+    try:
+        cells = possible_cells(tag, state)
+    except Exception as trouble:
+        say("   ShowPossibleCells could not run: %s"
+            % str(trouble).strip().splitlines()[-1])
+        return None
+    if cells is None:
+        return None
+    SHARED["possible_cells"] = dict(tag=tag, cells=cells, error=CELL_ERROR)
+    say()
+    say("   conventional cells this lattice can be read as (%s; Mantid"
+        % tag)
+    say("   ShowPossibleCells, scalar error <= %.2f), most symmetric first:"
+        % CELL_ERROR)
+    if not cells:
+        say("   none within that error - the lattice is triclinic as found,"
+            " or --cell-error is too tight")
+        return cells
+    say("   %4s %6s  %-16s %8s %8s %8s %7s %7s %7s %9s"
+        % ("form", "error", "lattice", "a", "b", "c", "alpha", "beta",
+           "gamma", "volume"))
+    for item in cells[:CELLS_SHOWN]:
+        say("   %4d %6.3f  %-16s %8.4f %8.4f %8.4f %7.2f %7.2f %7.2f %9.2f%s"
+            % ((item["form"], item["error"],
+                "%s %s" % (item["lattice"], item["centring"]))
+               + tuple(item["cell"]) + (item["volume"],
+                                         "   <- the --cell given"
+                                         if item["given"] else "")))
+    if len(cells) > CELLS_SHOWN:
+        say("   ... %d more (raise --cell-error to see fewer, lower it to"
+            " drop them)" % (len(cells) - CELLS_SHOWN))
+    if CELL and not any(item["given"] for item in cells):
+        say("   the --cell given is NOT among them: check it")
+    return cells
+
 
 
 # ---------------------------------------------------- one cell, many runs --
@@ -2436,15 +3121,18 @@ def step_normalise():
         return None
     if IDF:
         LoadInstrument(Workspace=name, Filename=IDF, RewriteSpectraMap=False)
+    norm_t0, norm_slope = t0_for(NORMALISATION, "normalisation", band=lam)
+    SHARED["norm_t0"] = (norm_t0, norm_slope)
+    apply_t0_slope(name, "normalisation", norm_slope)
     unwrap_frames("normalisation", name)
     if mtd[name].getNumberHistograms() != len(first["two_theta"]):
         say("   %s has %d spectra and the runs have %d - not the same detector"
             % (NORMALISATION, mtd[name].getNumberHistograms(),
                len(first["two_theta"])))
         return None
-    if T0:
+    if norm_t0:
         ChangeBinOffset(InputWorkspace=name, OutputWorkspace=name,
-                        Offset=-float(T0))
+                        Offset=-float(norm_t0))
     ConvertUnits(InputWorkspace=name, OutputWorkspace=name,
                  Target="Wavelength", EMode="Elastic")
     CropWorkspace(InputWorkspace=name, OutputWorkspace=name, XMin=lam[0],
@@ -3091,6 +3779,191 @@ def step_integrate():
 
 
 # ------------------------------------------------------------------ save --
+
+# ----------------------------------- completeness by shell (23 Nov 2026) --
+# After NeuXtalViz (ORNL, experiment planner): unique reflections, completeness
+# and redundancy in shells of equal width in 1/d^2, as CountReflections gives
+# them.  Counted here with the symmetry operations of Mantid's point group,
+# so that the integrated rows are used as they are (no peaks workspace).
+LAUE_OF_SYSTEM = {"triclinic": "-1", "monoclinic": "2/m",
+                  "monoclinic-c": "112/m", "orthorhombic": "mmm",
+                  "tetragonal": "4/mmm", "rhombohedral": "-3m r",
+                  "hexagonal": "6/mmm", "cubic": "m-3m"}
+
+
+def system_of_cell(cell, tol=1e-3, angle_tol=0.01):
+    """The crystal system the equalities of a cell say (the refinement keeps
+    them exactly, see pattern_of)."""
+    a, b, c, al, be, ga = cell
+    same = lambda x, y: abs(x - y) <= tol*max(x, y)       # noqa: E731
+    right = [abs(v - 90.0) <= angle_tol for v in (al, be, ga)]
+    if all(right):
+        if same(a, b) and same(b, c):
+            return "cubic"
+        if same(a, b):
+            return "tetragonal"
+        return "orthorhombic"
+    if right[0] and right[1] and abs(ga - 120.0) <= angle_tol and same(a, b):
+        return "hexagonal"
+    if same(a, b) and same(b, c) and abs(al - be) <= angle_tol \
+            and abs(be - ga) <= angle_tol:
+        return "rhombohedral"
+    if right[0] and right[2]:
+        return "monoclinic"
+    if right[0] and right[1]:
+        return "monoclinic-c"
+    return "triclinic"
+
+
+def laue_operations(name):
+    """Integer matrices M (hkl' = M hkl) of the point group, with the
+    inversion added: Friedel pairs count as one reflection."""
+    from mantid.geometry import PointGroupFactory
+    from mantid.kernel import V3D
+    group = PointGroupFactory.createPointGroup(name)
+    found = []
+    for operation in group.getSymmetryOperations():
+        columns = []
+        for unit in np.eye(3):
+            v = operation.transformHKL(V3D(*[float(x) for x in unit]))
+            columns.append([v[0], v[1], v[2]])
+        found.append(np.rint(np.array(columns).T).astype(np.int64))
+    found += [-m for m in found]
+    unique = []
+    for m in found:
+        if not any((m == u).all() for u in unique):
+            unique.append(m)
+    return unique
+
+
+def canonical_keys(hkl, operations, largest):
+    """One integer per reflection, the same for all its equivalents; largest
+    = the largest |index| of every set that will be compared."""
+    hkl = np.asarray(hkl, dtype=np.int64)
+    if not len(hkl):
+        return np.zeros(0, dtype=np.int64)
+    off = 3*int(largest) + 1
+    base = 2*off + 1
+    best = None
+    for m in operations:
+        e = hkl @ m.T + off
+        key = (e[:, 0]*base + e[:, 1])*base + e[:, 2]
+        best = key if best is None else np.maximum(best, key)
+    return best
+
+
+def completeness_table(rows, cell, centring, group, shells=None):
+    """Completeness and redundancy of the kept reflections of all runs.
+
+    rows: integrated rows (h k l I sigma d ...  coverage in column 8).  The
+    d range is the one the reflections reach; theory is every reflection the
+    centring allows in it."""
+    shells = shells or COMPLETENESS_SHELLS
+    rows = np.asarray(rows, dtype=float)
+    rows = rows[rows[:, 8] >= MIN_COVERAGE]
+    if not len(rows):
+        return None
+    operations = laue_operations(group)
+    basis = cell_to_basis(cell)
+    hkl = np.rint(rows[:, :3]).astype(np.int64)
+    d_obs = 2*np.pi/np.linalg.norm((basis @ hkl.T).T, axis=1)
+    d_min, d_max = float(d_obs.min()), float(d_obs.max())
+    direct = np.linalg.inv(basis/(2*np.pi)).T
+    reach = [int(np.floor(np.linalg.norm(direct[:, i])/d_min)) for i in
+             range(3)]
+    if np.prod([2*r + 1 for r in reach]) > 3.0e7:
+        say("   completeness: the cell is too large for d >= %.3f A here"
+            % d_min)
+        return None
+    grid = np.array(np.meshgrid(*[np.arange(-r, r + 1) for r in reach],
+                                indexing="ij")).reshape(3, -1).T
+    grid = grid[np.abs(grid).sum(axis=1) > 0]
+    grid = grid[allowed_by_centring(grid, centring)]
+    d_all = 2*np.pi/np.linalg.norm((basis @ grid.T).T, axis=1)
+    inside = (d_all >= d_min*(1 - 1e-9)) & (d_all <= d_max*(1 + 1e-9))
+    grid, d_all = grid[inside], d_all[inside]
+    largest = max(int(np.abs(grid).max()) if len(grid) else 0,
+                  int(np.abs(hkl).max()))
+    theory_keys = canonical_keys(grid, operations, largest)
+    obs_keys = canonical_keys(hkl, operations, largest)
+    allowed = allowed_by_centring(hkl, centring)
+    isig = rows[:, 3]/np.maximum(rows[:, 4], 1e-12)
+    edges = 1.0/np.sqrt(np.linspace(1/d_max**2, 1/d_min**2, shells + 1))
+
+    def line(label, pick_theory, pick_obs, hi, lo):
+        theory = np.unique(theory_keys[pick_theory])
+        seen = np.unique(obs_keys[pick_obs & allowed])
+        seen = seen[np.isin(seen, theory)]
+        n = int((pick_obs & allowed).sum())
+        return dict(shell=label, d_hi=float(hi), d_lo=float(lo),
+                    theory=int(len(theory)), unique=int(len(seen)),
+                    completeness=100.0*len(seen)/max(len(theory), 1),
+                    redundancy=n/max(len(seen), 1), observed=n,
+                    isig=float(np.mean(isig[pick_obs])) if pick_obs.any()
+                    else float("nan"))
+
+    table = []
+    for i in range(shells):
+        hi, lo = edges[i], edges[i + 1]
+        last = i == shells - 1
+        pt = (d_all <= hi*(1 + 1e-9)) & ((d_all > lo) | last)
+        po = (d_obs <= hi*(1 + 1e-9)) & ((d_obs > lo) | last)
+        table.append(line("%.3f-%.3f" % (hi, lo), pt, po, hi, lo))
+    table.append(line("overall", np.ones(len(d_all), bool),
+                      np.ones(len(d_obs), bool), d_max, d_min))
+    return dict(group=group, centring=centring, rows=table,
+                forbidden=int((~allowed).sum()))
+
+
+def report_completeness(merged):
+    """Step 10: the table for all runs together, printed, written to
+    STEM_completeness.csv and kept in SHARED['completeness']."""
+    cell = SHARED.get("cell") or CELL
+    if not cell:
+        say("   completeness: no cell, so nothing to count against")
+        return None
+    group = POINT_GROUP or LAUE_OF_SYSTEM[system_of_cell(cell)]
+    rows = np.vstack([np.asarray(r, dtype=float)[:, :9] for _, r in merged])
+    try:
+        found = completeness_table(rows, cell, CENTRING, group)
+    except Exception as trouble:
+        say("   completeness could not be counted (point group %s): %s"
+            % (group, str(trouble).strip().splitlines()[-1]))
+        return None
+    if found is None:
+        return None
+    SHARED["completeness"] = found
+    say()
+    say("   completeness of the kept reflections, all runs together, point"
+        " group %s%s," % (group, "" if POINT_GROUP else
+                         " (from the cell; --point-group to change it)"))
+    say("   centring %s; theory = every reflection the centring allows in"
+        " the d range reached:" % CENTRING)
+    say("   %-13s %8s %8s %9s %11s %8s %8s"
+        % ("d (A)", "theory", "unique", "complete", "redundancy", "rows",
+           "<I/sig>"))
+    for item in found["rows"]:
+        say("   %-13s %8d %8d %8.1f%% %11.2f %8d %8.1f"
+            % (item["shell"], item["theory"], item["unique"],
+               item["completeness"], item["redundancy"], item["observed"],
+               item["isig"]))
+    if found["forbidden"]:
+        say("   %d kept rows are forbidden by centring %s and are not counted"
+            % (found["forbidden"], CENTRING))
+    path = "%s_completeness.csv" % OUTPUT
+    with open(path, "w") as handle:
+        handle.write("shell,d_hi,d_lo,theory,unique,completeness,redundancy,"
+                     "rows,mean_I_over_sigma,point_group\n")
+        for item in found["rows"]:
+            handle.write("%s,%.4f,%.4f,%d,%d,%.2f,%.3f,%d,%.3f,%s\n"
+                         % (item["shell"], item["d_hi"], item["d_lo"],
+                            item["theory"], item["unique"],
+                            item["completeness"], item["redundancy"],
+                            item["observed"], item["isig"], group))
+    say("   %-28s completeness by shell" % path)
+    return found
+
+
 def step_save():
     head("10. write the reflections out")
     if not any(state.get("rows") is not None for _, _, state in each_run()):
@@ -3182,14 +4055,21 @@ def step_save():
             say("   NOT R_int - that needs the Laue class of the space group to")
             say("   merge symmetry equivalents, which this workflow does not")
             say("   yet know.")
+    report_completeness(merged)
     if SHARED.get("cell"):
         cell = SHARED["cell"]
         say()
         say("   cell as measured: a=%.4f b=%.4f c=%.4f alpha=%.3f beta=%.3f "
             "gamma=%.3f" % tuple(cell))
         say("   Its SHAPE belongs to the crystal.  Its SCALE carries t0, which")
-        say("   was %s." % ("%.0f us, from %s" % (T0, T0_SOURCE) if T0
-                            else "zero - so the scale is uncalibrated"))
+        if T0_MODE == "chopper":
+            say("   was taken per run from the pulse-shaping choppers:")
+            for tag, _, state in each_run():
+                say("     %-34s t0 = %.1f %+.1f us/A x lambda"
+                    % (tag, run_t0(state), state.get("t0_slope", 0.0)))
+        else:
+            say("   was %s." % ("%.0f us, from %s" % (T0, T0_SOURCE) if T0
+                                else "zero - so the scale is uncalibrated"))
     return path
 
 
@@ -3274,9 +4154,25 @@ Several NeXus files at once; one normalisation file for all of them.
                        the run; this option exists because the file in use here
                        has the angle baked into absolute voxel positions.
   --bank-component N   the component --gamma turns; found in the file if absent
-  --t0 US              t0 in microseconds, from a calibration.  Left out, the
-                       instrument's 't0' parameter is used (3000 us in
-                       MAGiC_Parameters.xml); 0 only if there is none
+  --t0 chopper|US      (default chopper, 13 Nov 2026) t0 + C x lambda for
+                       each run from the two pulse-shaping choppers in its
+                       NeXus file (speed, delay, slit_edges, distance): the
+                       mean emission time of the neutrons the pair lets
+                       through at each lambda, over the 2857 us pulse, fitted
+                       by a line over the band (--lambda, else where anything
+                       gets through).  No choppers, or parked: falls back to
+                       2095.8 - 260.9 x lambda (diamond).  A number = t0 in
+                       microseconds from a calibration (the override)
+  --moderator-lag A,B  chopper mode: the moderator lag A + B x lambda, us,
+                       added to the emission time (default 667,-261: the
+                       14 Hz diamond calibration minus the pulse centre;
+                       re-measure on real data; 0,0 = pulse only)
+  --t0-slope C         with a numeric --t0: emission time t0 + C x lambda, C
+                       in us per Angstrom (default 0).  Diamond calibration of the Nov 2026 model,
+                       L1 fixed at 159.397 m: --t0 2095.8 --t0-slope -260.9
+                       (a constant t0 = 1724.3 us leaves -0.2 .. +0.8 %% in d,
+                       going with lambda).  Applied as an effective L1 =
+                       L1 + C h/m, which is exactly the same conversion
   --bank a|b           the bank whose events go into Q space   (default a).
                        A and B are different detectors and are never mixed;
                        the other one is masked.
@@ -3295,6 +4191,9 @@ Several NeXus files at once; one normalisation file for all of them.
                        nothing to unwrap); a number gives it in ms.  Needs
                        files converted with a --tof-window longer than the
                        frame edge (e.g. 22,92), see batch_convert.py
+  --one-crystal        all runs are one crystal (goniometer applied): a run
+                       below 10 x chance takes the best run's orientation as
+                       it is.  For the segments of a merged file
   --ub-per-run         refine each run's UB on its centroided predictions and
                        predict again before integrating, as sx_magic does
                        (default; a cell edge drifting > 3 %% keeps the
@@ -3305,6 +4204,13 @@ Several NeXus files at once; one normalisation file for all of them.
   --index-peaks N      brightest peaks used to find the lattice  (default 45)
   --tolerance X        sigmas for calling an index integer  (default 2.5)
   --out STEM           stem for the files written           (default workflow)
+  --point-group NAME   Laue class for the completeness table of step 10, as
+                       Mantid writes it: -1 2/m 112/m mmm 4/m 4/mmm -3 -3m1
+                       -31m "-3m r" 6/m 6/mmm m-3 m-3m (default: the highest
+                       one the refined cell allows - its equalities)
+  --cell-error X       step 6 lists the conventional cells of the lattice
+                       found (Mantid ShowPossibleCells) with a scalar error
+                       up to X                              (default 0.2)
   --steps a,b,c        run only these:
                        %s
   --ask                stop at every proposal instead of taking it
@@ -3317,7 +4223,7 @@ Several NeXus files at once; one normalisation file for all of them.
                        Mantid's own log; in Workbench only the script output.
   --help
 
-  a crystal simulated in three orientations (README.md):
+  a crystal simulated in three orientations (README_magic_workflow.md):
   python3 magic_workflow.py mysample_1.nxs mysample_2.nxs mysample_3.nxs \\
           --cell 2.89060,9.80240,12.58040 --centring C \\
           --t0 1715 --unwrap auto --lambda 0.65,2.25 --two-theta-min 20 \\
@@ -3333,15 +4239,17 @@ EXTENSIONS = (".nxs", ".h5", ".hdf", ".hdf5", ".nx5", ".nexus")
 def parse(argv):
     """Files, steps and options, in any order."""
     global RUNS, NORMALISATION, SYSTEM, IDF, BANK_GAMMA, T0, AUTO, KEEP_MD
+    global T0_SLOPE, T0_MODE, MODERATOR_LAG
     global T0_SOURCE, BANK, PEAK_DISTANCE
     global OUTPUT, TWO_THETA_MIN, LAMBDA_BAND, PEAK_SIGMAS, MIN_COVERAGE
     global PEAK_SIGMAS_R, PEAK_SIGMAS_T
     global PEAK_SIGMAS_AUTO, NORM_MODEL
     global INDEX_PEAKS, INDEX_TOLERANCE, CELL, REFINE, SYSTEM_GIVEN
     global REFINE_NAMES, CENTRING, D_RANGE, LORENTZ
-    global CENTROID_RADIUS, UB_PER_RUN, UNWRAP
+    global CENTROID_RADIUS, UB_PER_RUN, UNWRAP, ONE_CRYSTAL
     global INDEX_SIGMA_T, ERROR_SCALE, BANK_COMPONENT, IDF_GAMMA
     global BANK_GAMMA_B, IDF_GAMMA_B, MAX_WARNINGS, MAX_ERRORS
+    global POINT_GROUP, CELL_ERROR
     names = {name for name, _ in STEPS}
     files, steps = [], []
     i = 0
@@ -3357,8 +4265,10 @@ def parse(argv):
             if "=" in key:
                 key, value = key.split("=", 1)
             if key in ("ask", "keep-md", "no-lorentz", "ub-per-run",
-                       "common-ub"):
-                if key == "ask":
+                       "common-ub", "one-crystal"):
+                if key == "one-crystal":
+                    ONE_CRYSTAL = True
+                elif key == "ask":
                     AUTO = False
                 elif key == "keep-md":
                     KEEP_MD = True
@@ -3442,7 +4352,16 @@ def parse(argv):
             elif key == "idf-gamma-b":
                 IDF_GAMMA_B = float(value)
             elif key == "t0":
-                T0, T0_SOURCE = float(value), "the command line"
+                if value.strip().lower() == "chopper":
+                    T0_MODE, T0 = "chopper", None
+                else:
+                    T0_MODE = "fixed"
+                    T0, T0_SOURCE = float(value), "the command line"
+            elif key == "moderator-lag":
+                parts = [float(v) for v in value.split(",")]
+                MODERATOR_LAG = (parts[0], parts[1] if len(parts) > 1 else 0.0)
+            elif key == "t0-slope":
+                T0_SLOPE = float(value)
             elif key == "bank":
                 BANK = value.strip().lower()
                 if BANK not in ("a", "b"):
@@ -3492,6 +4411,10 @@ def parse(argv):
                 MAX_ERRORS = int(value)
             elif key == "out":
                 OUTPUT = value
+            elif key == "point-group":
+                POINT_GROUP = value.strip()
+            elif key == "cell-error":
+                CELL_ERROR = float(value)
             elif key == "steps":
                 steps.extend(v for v in value.replace(",", " ").split() if v)
             else:
@@ -3506,7 +4429,10 @@ def parse(argv):
             say("%s is neither a file that exists nor a step name" % item)
             say("steps: %s" % " ".join(sorted(names)))
             return None, None
-    RUNS = files
+    # 23 Nov 2026: a merged file (batch_convert.py --merge) becomes one run
+    # per segment of constant settings; the GUI calls parse() too
+    RUNS = expand_merged([f for f in files if os.path.exists(f)]) + \
+        [f for f in files if not os.path.exists(f)]
     return files, steps
 
 
@@ -3538,6 +4464,9 @@ def _run(files, steps):
         say("no such step: %s" % ", ".join(unknown))
         return 1
     say("files      : %s" % "  ".join(files))
+    if SEGMENTS:
+        say("runs       : %d (merged files cut into segments, see above)"
+            % len(RUNS))
     if CELL:
         say("cell       : a=%.4f b=%.4f c=%.4f alpha=%.3f beta=%.3f gamma=%.3f"
             % tuple(CELL))
@@ -3555,11 +4484,20 @@ def _run(files, steps):
                                   CENTRING_NAMES.get(CENTRING.upper(), "?")))
     say("lorentz    : %s" % ("applied" if LORENTZ else "NOT applied"))
     say("bank       : %s only - the other bank is masked" % BANK.upper())
-    if T0 is None:
+    if T0_MODE == "chopper":
+        say("t0         : chopper - t0 + C lambda per run from the pulse-shaping"
+            " choppers in each file")
+        say("             (moderator lag %g + %g lambda us; no usable choppers"
+            " -> %.1f %+.1f us/A x lambda)" % (MODERATOR_LAG + T0_FALLBACK))
+        if T0_SLOPE:
+            say("             --t0-slope is ignored without a numeric --t0")
+    elif T0 is None:
         say("t0         : from the instrument's 't0' parameter, read at load")
     else:
         say("t0         : %.0f us%s" % (T0, "" if T0 else "  (uncalibrated)"))
-    if T0 is not None and not T0:
+        if T0_SLOPE:
+            say("             + %.1f us/A x lambda (--t0-slope)" % T0_SLOPE)
+    if T0_MODE != "chopper" and T0 is not None and not T0:
         say("             with t0 = 0 every wavelength is off by t0*3.956e-3/L,")
         say("             so |Q| carries an error going as 1/lambda.  That is")
         say("             not a common scale - it distorts the cell shape.")

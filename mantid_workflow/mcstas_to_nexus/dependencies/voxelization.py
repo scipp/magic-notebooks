@@ -16,6 +16,33 @@ delta_gamma_vs = 1.05 deg.
 N_c = 32
 N_a = 128
 N_vs = 60
+
+CODA 00029329 (Nov 2026): bank A follows the voxel map of the CODA file
+-----------------------------------------------------------------------
+(DetectorA(..., coda_layout=True), used for bank A everywhere; bank B is
+unchanged, see the README.)  Measured against
+raw_data/coda/coda_magic_999999_00029329.hdf, magic_detector_a:
+
+* ID numbering: the vertical-segment index of the ID runs the other way,
+  n_vs(ID) = 2 N_vs - 1 - n_vs(geometric); n_a and n_c unchanged.  The
+  geometric index n_vs (0 at gamma = 0, both voxels of blade k are 2k, 2k+1,
+  2k+1 on the larger-gamma side) is what all the geometry below uses; only the
+  ID <-> index conversion is reversed.  CODA ID 1 is at gamma = 61.95 deg.
+* Voxel = box between the blade (B4C plane) and a face parallel to it at the
+  distance w(s) = W0 + s sin(delta_gamma_vs / 2), W0 = 8.4501 mm,
+  s = distance along the blade from its inner end; depth r_vs / N_c along the
+  blade.  calc_xyz_by_id returns the centre of the box (the centroid of the 8
+  CODA vertices = the CODA pixel offset), i.e. w/2 off the blade, not the
+  blade plane (placement="plane" gives the old pair-on-the-plane position).
+* Anode rows: not equal in y but equal in angle seen from the point
+  (y = h(s), R(s) = r_d + s - dR(s) along the blade):
+      h(s)  = -0.075242 - 0.000603 s      dR(s) = 0.010418 - 0.000055 s
+      e_t = atan((a_t(s) - h)/R), e_b = atan((a_b(s) - h)/R),
+      row edge j: y = h + R tan(e_t + (e_b - e_t) j / N_a),  j = 0..N_a
+  The rows still span exactly a_t(s) .. a_b(s), so the McStas cut (which events
+  are inside the trapezoidal blade, MAGiC_instr.instr) is unchanged.  This rule
+  reproduces the CODA row edges to 0.04 mm (rms 0.018 mm); the horizontal
+  corners to 0.001 mm.
 """
 
 import numpy
@@ -45,6 +72,33 @@ class DetectorA:
     gamma_d: float = numpy.radians(0.00)
     n_id_0: int = 1
 
+    # CODA 00029329 layout (see the module docstring); False = the old model
+    coda_layout: bool = False
+    w_0: float = 0.0084501
+    row_h_0: float = -0.075242
+    row_h_1: float = -0.000603
+    row_dr_0: float = 0.010418
+    row_dr_1: float = -0.000055
+
+    def _id_vs(self, n_vs):
+        """geometric n_vs <-> the n_vs of the ID (the map is its own inverse)"""
+        if self.coda_layout:
+            return 2 * self.N_vs - 1 - n_vs
+        return n_vs
+
+    def _row_frame(self, x_c):
+        """(h, R, e_t, e_b) of the equal-angle anode rows at depth x_c."""
+        s = self.r_vs * x_c
+        h = self.row_h_0 + self.row_h_1 * s
+        big_r = self.r_d + s - (self.row_dr_0 + self.row_dr_1 * s)
+        a_t = _calc_a_prime_by_a_b_x(self.a_t, self.b_t, x_c)
+        a_b = _calc_a_prime_by_a_b_x(self.a_b, self.b_b, x_c)
+        return h, big_r, numpy.arctan2(a_t - h, big_r), numpy.arctan2(a_b - h, big_r)
+
+    def _row_edge_y(self, j, x_c):
+        h, big_r, e_t, e_b = self._row_frame(x_c)
+        return h + big_r * numpy.tan(e_t + (e_b - e_t) * j / self.N_a)
+
     def _calc_id_by_n_vsac(
         self,
         n_vs,
@@ -53,7 +107,7 @@ class DetectorA:
     ):
         """Calculate ID of detector base on position of vertical segment, anode and cathode."""
 
-        n_id = n_vs + (n_a + n_c * self.N_a) * 2 * self.N_vs + self.n_id_0
+        n_id = self._id_vs(n_vs) + (n_a + n_c * self.N_a) * 2 * self.N_vs + self.n_id_0
         return n_id
 
     def _calc_n_vsac_by_id(
@@ -98,7 +152,7 @@ class DetectorA:
         hh = numpy.floor_divide(hh, self.N_c)
         if numpy.any(hh > 0):
             raise UserWarning("Incorrect n_id")
-        return n_vs, n_a, n_c
+        return self._id_vs(n_vs), n_a, n_c
 
     def _calc_x_c_by_n_c(self, n_c):
         return (n_c + 0.5) / self.N_c
@@ -141,11 +195,45 @@ class DetectorA:
 
         return np_xyz
 
+    def _calc_xyz_centre_by_n_vsac(self, n_vs, n_a, n_c):
+        """CODA voxel centre: centroid of the box between the blade and the
+        face at w(s), rows from the equal-angle rule (coda_layout)."""
+        k = numpy.floor_divide(n_vs, 2)
+        side = numpy.where(numpy.mod(n_vs, 2) == 1, 1.0, -1.0)
+        gamma = self.gamma_d + k * self.delta_gamma_vs
+        alpha = gamma + self.omega_vs
+        x_in = n_c / self.N_c
+        x_out = (n_c + 1) / self.N_c
+        s_mid = self.r_vs * (n_c + 0.5) / self.N_c
+        # w is linear in s, so the centroid of the 4 corners is w(s_mid)/2 off
+        w_mid = self.w_0 + s_mid * numpy.sin(0.5 * abs(self.delta_gamma_vs))
+        off = side * 0.5 * w_mid
+        x_e = self.r_d * numpy.sin(gamma) + s_mid * numpy.sin(alpha) + off * numpy.cos(alpha)
+        z_e = self.r_d * numpy.cos(gamma) + s_mid * numpy.cos(alpha) - off * numpy.sin(alpha)
+        y_e = 0.25 * (self._row_edge_y(n_a, x_in) + self._row_edge_y(n_a + 1, x_in)
+                      + self._row_edge_y(n_a, x_out) + self._row_edge_y(n_a + 1, x_out))
+        return numpy.stack((x_e, y_e, z_e), axis=0)
+
     def calc_xyz_by_id(
         self,
         n_id,
+        placement="centre",
     ):
+        """Position of voxel n_id in the bank frame.
+
+        placement "centre" (default): with coda_layout the CODA voxel centre;
+        "plane": both voxels of a pair on their blade (the old model).  Without
+        coda_layout it is always the old pair-on-the-plane position.
+        """
         n_vs, n_a, n_c = self._calc_n_vsac_by_id(n_id)
+        if self.coda_layout and placement == "centre":
+            return self._calc_xyz_centre_by_n_vsac(n_vs, n_a, n_c)
+        if self.coda_layout:
+            # on the blade, at the row centre of the equal-angle rule
+            np_xyz = self._calc_xyz_by_n_vsac(n_vs, n_a, n_c)
+            x_c = (n_c + 0.5) / self.N_c
+            np_xyz[1] = 0.5 * (self._row_edge_y(n_a, x_c) + self._row_edge_y(n_a + 1, x_c))
+            return np_xyz
 
         np_xyz = self._calc_xyz_by_n_vsac(
             n_vs,
@@ -183,7 +271,11 @@ class DetectorA:
         a_prime_t = _calc_a_prime_by_a_b_x(self.a_t, self.b_t, x_c)
         a_prime_b = _calc_a_prime_by_a_b_x(self.a_b, self.b_b, x_c)
 
-        y_a = (y_e - a_prime_t) / (a_prime_b - a_prime_t)
+        if self.coda_layout:
+            h, big_r, e_t, e_b = self._row_frame(x_c)
+            y_a = (numpy.arctan2(y_e - h, big_r) - e_t) / (e_b - e_t)
+        else:
+            y_a = (y_e - a_prime_t) / (a_prime_b - a_prime_t)
         n_a = numpy.floor(self.N_a * y_a).astype(int)
 
         gamma = numpy.atan2(x_e, z_e)
@@ -221,11 +313,16 @@ class DetectorA:
 
         return np_id
 
+def bank_a(omega_vs, coda_layout=True):
+    """Bank A as the CODA 00029329 voxel map has it (omega_vs in radians)."""
+    return DetectorA(omega_vs=omega_vs, gamma_d=0, coda_layout=coda_layout)
+
+
 def calc_local_voxel_position_by_id_of_detector_a(np_id, omega_vs):
     """
     Calculate local position of voxel (center of the phase) by ID number
     """
-    det = DetectorA(omega_vs=omega_vs, gamma_d=0)
+    det = DetectorA(omega_vs=omega_vs, gamma_d=0, coda_layout=True)
     np_xyz = det.calc_xyz_by_id(np_id)
     return np_xyz
     
@@ -237,7 +334,7 @@ def voxelization_of_mcstas_events_for_detector_a(
     abs_logger_layers_dat_list_p_x_y_z_vx_vy_vz_t_id
     """
     # Here Gamma_d is zero as xyz are defined in coordinate system of arm
-    det = DetectorA(omega_vs=omega_vs, gamma_d=0)
+    det = bank_a(omega_vs)
     np_xyz = np_event[:, 1:4]
 
     n_vs, n_a, n_c = det._calc_n_vsac_by_xyz(np_xyz.transpose())

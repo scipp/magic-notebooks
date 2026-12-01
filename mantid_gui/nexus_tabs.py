@@ -1,0 +1,578 @@
+"""The 3D instrument view, the Detectors tab and the Monitors tab of the
+NeXus window.  They read the file with h5py through nexus_geometry.py; the
+3D drawing is view3d.py (OpenGL via pyqtgraph, or matplotlib)."""
+import numpy as np
+
+from qt_compat import QtCore, QtWidgets
+
+from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
+                                               NavigationToolbar2QT)
+from matplotlib.figure import Figure
+
+import nexus_geometry as geo
+import view3d
+
+try:
+    import h5py
+except ImportError:
+    h5py = None
+
+CLASS_COLOUR = {
+    "NXmoderator": (1.0, 0.55, 0.1, 1), "NXsource": (1.0, 0.55, 0.1, 1),
+    "NXdisk_chopper": (0.95, 0.3, 0.3, 1), "NXmonitor": (0.3, 0.9, 0.4, 1),
+    "NXaperture": (0.8, 0.8, 0.3, 1), "NXsample": (1, 1, 1, 1),
+    "NXguide": (0.5, 0.6, 1.0, 1), "NXpolarizer": (0.6, 0.5, 1.0, 1),
+    "NXflipper": (0.9, 0.5, 0.9, 1), "NXdetector": (0.3, 0.8, 1.0, 1),
+}
+BANK_COLOUR = [(0.3, 0.75, 1.0, 0.35), (1.0, 0.6, 0.3, 0.35)]
+
+
+def fill_segments(box, segments, allow_all=True):
+    box.blockSignals(True)
+    box.clear()
+    if allow_all:
+        box.addItem("all (each segment at its own angles)", None)
+    for s in segments:
+        box.addItem(geo.segment_label(s), s["index"])
+    box.blockSignals(False)
+
+
+# ------------------------------------------------------------ instrument --
+class InstrumentView(QtWidgets.QWidget):
+    """3D view of the components of NXinstrument, with the banks."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.handle = None
+        self.segs = []
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QtWidgets.QHBoxLayout()
+        self.area = QtWidgets.QComboBox()
+        self.area.addItems(["sample area (±3 m)", "collimation (±10 m)",
+                            "whole instrument"])
+        self.segment = QtWidgets.QComboBox()
+        self.segment.setToolTip("the bank angles and ω of this segment")
+        self.pixels = QtWidgets.QSpinBox()
+        self.pixels.setRange(1, 200)
+        self.pixels.setValue(10)
+        self.pixels.setPrefix("every ")
+        self.pixels.setSuffix(". voxel")
+        self.names = QtWidgets.QCheckBox("names")
+        self.names.setChecked(True)
+        for w in (QtWidgets.QLabel("show"), self.area, QtWidgets.QLabel(
+                "segment"), self.segment, self.pixels, self.names):
+            row.addWidget(w)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.scene = view3d.Scene3D()
+        lay.addWidget(self.scene, 1)
+        self.info = QtWidgets.QLabel("")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+        for w in (self.area, self.segment):
+            w.currentIndexChanged.connect(self.draw)
+        self.pixels.editingFinished.connect(self.draw)
+        self.names.toggled.connect(self.draw)
+
+    def set_file(self, handle):
+        self.handle = handle
+        self.segs = geo.segments(handle) if handle is not None else []
+        fill_segments(self.segment, self.segs, allow_all=False)
+
+    def draw(self):
+        if self.handle is None:
+            return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            self._draw()
+        except Exception as trouble:
+            self.info.setText("cannot draw: %s" % trouble)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _draw(self):
+        h = self.handle
+        k = self.segment.currentData()
+        seg = self.segs[k] if k is not None and k < len(self.segs) else None
+        pick = geo.pick_for(seg)
+        reach = [3.0, 10.0, 1e9][self.area.currentIndex()]
+        comps = geo.components(h, pick)
+        self.scene.clear()
+        shown = [c for c in comps if np.linalg.norm(c["pos"]) <= reach
+                 and c["cls"] not in ("NXpositioner", "NXcoordinate_system")]
+        beam = sorted([c for c in comps if c["cls"] in (
+            "NXmoderator", "NXdisk_chopper", "NXmonitor", "NXaperture",
+            "NXguide", "NXpolarizer", "NXflipper", "NXsample")
+            and np.linalg.norm(c["pos"]) <= reach], key=lambda c: c["pos"][2])
+        if len(beam) > 1:
+            self.scene.line(np.array([c["pos"] for c in beam]),
+                            color=(1, 1, 0.6, 0.5), width=2)
+        for c in shown:
+            if c["cls"] == "NXdetector":
+                continue
+            col = CLASS_COLOUR.get(c["cls"], (0.8, 0.8, 0.8, 1))
+            self.scene.points(c["pos"][None, :], color=col, size=10)
+            if self.names.isChecked():
+                self.scene.label(c["pos"][None, :], " " + c["name"], col)
+        every = self.pixels.value()
+        lines = []
+        for n, (name, path) in enumerate(sorted(geo.banks(h).items())):
+            xyz, _ = geo.bank_positions(h, path, pick)
+            xyz = xyz[::every]
+            if not len(xyz) or np.linalg.norm(xyz.mean(axis=0)) > reach:
+                continue
+            self.scene.points(xyz, color=BANK_COLOUR[n % 2], size=2)
+            if self.names.isChecked():
+                self.scene.label(xyz.mean(axis=0)[None, :], " " + name,
+                                 BANK_COLOUR[n % 2][:3] + (1,))
+            lines.append("%s: %d voxels shown" % (name, len(xyz)))
+        self.scene.show_all()
+        self.info.setText(
+            "<small>%d components (origin = end of the depends_on chains, the "
+            "sample; z along the beam, y up). %s. Bank angles: %s. Backend: "
+            "%s.</small>" % (len(shown), "; ".join(lines),
+                             geo.segment_label(seg) if seg else "first value",
+                             view3d.BACKEND))
+
+
+# ------------------------------------------------------------- detectors --
+class DetectorsTab(QtWidgets.QWidget):
+    """Events on the banks in 3D, for the banks and segments selected in the
+    lists, in the TOF window dragged on the spectrum below; Draw applies."""
+
+    CMAPS = ["plasma", "viridis", "inferno", "magma", "cividis", "turbo",
+             "jet", "hot", "gray"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.handle = None
+        self.path = None
+        self.segs = []
+        self.dirty = True
+        self.hist = None                 # (edges µs, counts) of last draw
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(2, 2, 2, 2)
+
+        # ---- left column: lists and options
+        side = QtWidgets.QWidget()
+        side.setMaximumWidth(270)
+        sl = QtWidgets.QVBoxLayout(side)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.addWidget(QtWidgets.QLabel("<b>banks</b> (Ctrl/Shift: several)"))
+        self.banks = QtWidgets.QListWidget()
+        self.banks.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.banks.setMaximumHeight(70)
+        sl.addWidget(self.banks)
+        sl.addWidget(QtWidgets.QLabel("<b>segments</b> (none selected = all)"))
+        self.segments = QtWidgets.QListWidget()
+        self.segments.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+        sl.addWidget(self.segments, 1)
+        row = QtWidgets.QHBoxLayout()
+        b_all = QtWidgets.QPushButton("all")
+        b_all.clicked.connect(self.segments.selectAll)
+        b_none = QtWidgets.QPushButton("none")
+        b_none.clicked.connect(self.segments.clearSelection)
+        row.addWidget(b_all)
+        row.addWidget(b_none)
+        sl.addLayout(row)
+        form = QtWidgets.QFormLayout()
+        self.tof_lo = QtWidgets.QDoubleSpinBox()
+        self.tof_hi = QtWidgets.QDoubleSpinBox()
+        for box, v in ((self.tof_lo, 0.0), (self.tof_hi, 71.5)):
+            box.setRange(0, 1000)
+            box.setDecimals(2)
+            box.setSuffix(" ms")
+            box.setValue(v)
+            box.editingFinished.connect(self._spin_to_span)
+        form.addRow("TOF from", self.tof_lo)
+        form.addRow("to", self.tof_hi)
+        self.cmap = QtWidgets.QComboBox()
+        self.cmap.addItems(self.CMAPS)
+        form.addRow("colour map", self.cmap)
+        self.log = QtWidgets.QCheckBox("log scale")
+        self.log.setChecked(True)
+        form.addRow("", self.log)
+        self.vmin = QtWidgets.QLineEdit()
+        self.vmax = QtWidgets.QLineEdit()
+        for e in (self.vmin, self.vmax):
+            e.setPlaceholderText("auto")
+        form.addRow("min", self.vmin)
+        form.addRow("max", self.vmax)
+        self.size = QtWidgets.QSpinBox()
+        self.size.setRange(1, 20)
+        self.size.setValue(4)
+        form.addRow("point size", self.size)
+        self.opacity = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.opacity.setRange(1, 100)
+        self.opacity.setValue(100)
+        self.opacity.setToolTip(
+            "opacity of the weakest voxels; it rises to 1 for the strongest.\n"
+            "Shift + mouse wheel (or Ctrl/Cmd + wheel) over the 3D view\n"
+            "changes it too; the plain wheel still zooms")
+        self.opacity_label = QtWidgets.QLabel("100 %")
+        row_o = QtWidgets.QHBoxLayout()
+        row_o.addWidget(self.opacity, 1)
+        row_o.addWidget(self.opacity_label)
+        form.addRow("opacity", row_o)
+        self.see_through = QtWidgets.QCheckBox("see through (no depth test)")
+        self.see_through.setToolTip("nothing in front hides a point behind "
+                                    "it; strong points are drawn last")
+        form.addRow("", self.see_through)
+        self.opacity.valueChanged.connect(self._opacity_changed)
+        self.see_through.toggled.connect(self._opacity_changed)
+        self.empty = QtWidgets.QCheckBox("empty voxels (grey)")
+        form.addRow("", self.empty)
+        sl.addLayout(form)
+        go = QtWidgets.QPushButton("Draw")
+        go.setStyleSheet("font-weight: bold; padding: 4px;")
+        go.clicked.connect(self.draw)
+        sl.addWidget(go)
+        outer.addWidget(side)
+
+        # ---- right: 3D + colour bar, spectrum below
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        top = QtWidgets.QWidget()
+        tl = QtWidgets.QHBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.scene = view3d.Scene3D()
+        self.cloud = None
+        target = getattr(self.scene, "view", None) or \
+            getattr(self.scene, "canvas", None)
+        if target is not None:
+            target.installEventFilter(self)
+        tl.addWidget(self.scene, 1)
+        self.bar_fig = Figure(figsize=(0.9, 4))
+        self.bar_canvas = FigureCanvasQTAgg(self.bar_fig)
+        self.bar_canvas.setFixedWidth(90)
+        tl.addWidget(self.bar_canvas)
+        split.addWidget(top)
+        below = QtWidgets.QWidget()
+        bl = QtWidgets.QVBoxLayout(below)
+        bl.setContentsMargins(0, 0, 0, 0)
+        self.figure = Figure(figsize=(5, 2), tight_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        bl.addWidget(self.canvas, 1)
+        self.info = QtWidgets.QLabel("")
+        self.info.setWordWrap(True)
+        bl.addWidget(self.info)
+        split.addWidget(below)
+        split.setSizes([560, 230])
+        outer.addWidget(split, 1)
+        self.span = None
+        self._spectrum_axes()
+
+    # ------------------------------------------------------------------
+    def set_file(self, handle, path):
+        self.handle, self.path = handle, path
+        self.dirty = True
+        self.hist = None
+        self.banks.clear()
+        bank_paths = geo.banks(handle) if handle is not None else {}
+        for name, p in sorted(bank_paths.items()):
+            ev = geo.event_group(handle, p)
+            n = ev["event_time_offset"].shape[0] if ev is not None and \
+                "event_time_offset" in ev else 0
+            item = QtWidgets.QListWidgetItem("%s  (%d events)" % (name, n))
+            item.setData(QtCore.Qt.UserRole, p)
+            self.banks.addItem(item)
+            item.setSelected(n > 0)
+        if not self.banks.selectedItems() and self.banks.count():
+            self.banks.item(0).setSelected(True)
+        first = next(iter(sorted(bank_paths.values())), None)
+        self.segs = geo.segments(handle, first) if handle is not None else []
+        self.segments.clear()
+        for s in self.segs:
+            item = QtWidgets.QListWidgetItem(geo.segment_label(s))
+            item.setData(QtCore.Qt.UserRole, s["index"])
+            self.segments.addItem(item)
+
+    def show_if_needed(self):
+        if self.dirty:
+            self.draw()
+
+    # ---- the TOF window on the spectrum
+    def _spectrum_axes(self):
+        from matplotlib.widgets import SpanSelector
+        self.figure.clear()
+        self.ax = self.figure.add_subplot(111)
+        self.ax.set_xlabel("event_time_offset (ms); drag to choose the "
+                           "TOF window, then Draw")
+        self.ax.set_ylabel("events")
+        kwargs = dict(useblit=True, interactive=True, drag_from_anywhere=True,
+                      props=dict(alpha=0.2, facecolor="C1"))
+        try:
+            self.span = SpanSelector(self.ax, self._span_moved, "horizontal",
+                                     **kwargs)
+        except TypeError:                       # older matplotlib
+            self.span = SpanSelector(self.ax, self._span_moved, "horizontal",
+                                     useblit=True)
+
+    def _span_moved(self, lo, hi):
+        if hi - lo <= 0:
+            return
+        self.tof_lo.setValue(lo)
+        self.tof_hi.setValue(hi)
+
+    def _spin_to_span(self):
+        try:
+            self.span.extents = (self.tof_lo.value(), self.tof_hi.value())
+            self.canvas.draw_idle()
+        except Exception:
+            pass
+
+    def _plot_spectrum(self, edges, counts):
+        self._spectrum_axes()
+        self.ax.stairs(counts, edges/1e3, color="C0")
+        self.ax.set_xlim(edges[0]/1e3, edges[-1]/1e3)
+        self._spin_to_span()
+        self.canvas.draw_idle()
+
+    # ---- drawing
+    def _number(self, edit):
+        try:
+            return float(edit.text())
+        except ValueError:
+            return None
+
+    def draw(self):
+        if self.handle is None or self.banks.count() == 0:
+            return
+        self.dirty = False
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            self._draw()
+        except Exception as trouble:
+            self.info.setText("cannot draw: %s" % trouble)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _draw(self):
+        h = self.handle
+        paths = [i.data(QtCore.Qt.UserRole) for i in
+                 self.banks.selectedItems()]
+        picked = sorted(i.data(QtCore.Qt.UserRole) for i in
+                        self.segments.selectedItems())
+        segs = [self.segs[k] for k in picked] if picked else \
+            (self.segs or [None])
+        tof = (1e3*self.tof_lo.value(), 1e3*self.tof_hi.value())
+        points, values, hist_total, edges = [], [], None, None
+        lines = []
+        self.scene.clear()
+        self.cloud = None
+        for path in paths:
+            total = 0.0
+            for seg in segs:
+                counts, edges, hist = geo.bank_counts(h, path, seg, tof)
+                hist_total = hist if hist_total is None else hist_total + hist
+                hit = counts > 0
+                total += counts.sum()
+                if not hit.any():
+                    continue
+                xyz, _ = geo.bank_positions(h, path, geo.pick_for(seg))
+                points.append(xyz[hit])
+                values.append(counts[hit])
+            if self.empty.isChecked():
+                xyz, _ = geo.bank_positions(h, path, geo.pick_for(segs[0]))
+                self.scene.points(xyz[::20], color=(0.5, 0.5, 0.5, 0.15),
+                                  size=1)
+            lines.append("%s: %.6g events in the window" % (
+                path.split("/")[-1], total))
+        vmin, vmax = self._number(self.vmin), self._number(self.vmax)
+        log = self.log.isChecked()
+        cmap = self.cmap.currentText()
+        if points:
+            p, v = np.vstack(points), np.concatenate(values)
+            lo = vmin if vmin is not None else float(v.min())
+            hi = vmax if vmax is not None else float(v.max())
+            if log:
+                lo = max(lo, 1e-3)
+            self.cloud = self.scene.points(
+                p, values=v, size=self.size.value(), log=log, cmap=cmap,
+                vmin=np.log10(lo) if log else lo,
+                vmax=np.log10(hi) if log else hi,
+                opacity=self.opacity.value()/100.0,
+                see_through=self.see_through.isChecked())
+            self._colour_bar(cmap, lo, hi, log)
+            lines.append("%d voxels with events, max %.4g per voxel"
+                         % (len(v), v.max()))
+        else:
+            self.bar_fig.clear()
+            self.bar_canvas.draw_idle()
+        self.scene.points(np.zeros((1, 3)), color=(1, 1, 1, 1), size=8)
+        self.scene.show_all()
+        if hist_total is not None:
+            self._plot_spectrum(edges, hist_total)
+        segtext = ", ".join(str(k) for k in picked) if picked else "all"
+        self.info.setText("<small>%s. Segments: %s. TOF %.2f–%.2f ms. "
+                          "White dot = sample. Backend: %s.</small>" % (
+                              "; ".join(lines), segtext, tof[0]/1e3,
+                              tof[1]/1e3, view3d.BACKEND))
+
+    # ---- opacity: slider, Shift/Ctrl + wheel over the 3D view
+    def _opacity_changed(self, *_):
+        self.opacity_label.setText("%d %%" % self.opacity.value())
+        if self.cloud is not None:
+            self.scene.set_opacity(self.cloud, self.opacity.value()/100.0,
+                                   self.see_through.isChecked())
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Wheel:
+            mods = event.modifiers()
+            if mods & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier
+                       | QtCore.Qt.MetaModifier):
+                delta = event.angleDelta()
+                step = delta.y() or delta.x()      # Shift turns it sideways
+                if step:
+                    self.opacity.setValue(self.opacity.value()
+                                          + (3 if step > 0 else -3))
+                return True
+        return super().eventFilter(obj, event)
+
+    def _colour_bar(self, cmap, lo, hi, log):
+        from matplotlib import colormaps
+        from matplotlib.cm import ScalarMappable
+        from matplotlib.colors import LogNorm, Normalize
+        self.bar_fig.clear()
+        ax = self.bar_fig.add_axes([0.08, 0.05, 0.25, 0.9])
+        norm = LogNorm(lo, max(hi, lo*1.001)) if log else \
+            Normalize(lo, max(hi, lo + 1e-9))
+        self.bar_fig.colorbar(ScalarMappable(norm=norm,
+                                             cmap=colormaps[cmap]),
+                              cax=ax, label="events per voxel")
+        self.bar_canvas.draw_idle()
+
+
+# -------------------------------------------------------------- monitors --
+class MonitorsTab(QtWidgets.QWidget):
+    """The beam monitors: spectrum against TOF (and λ without t0), and the
+    count per pulse in time with the segment boundaries."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.handle = None
+        self.dirty = True
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        row = QtWidgets.QHBoxLayout()
+        self.axis = QtWidgets.QComboBox()
+        self.axis.addItems(["TOF (ms)", "λ (Å), t0 below"])
+        self.t0 = QtWidgets.QDoubleSpinBox()
+        self.t0.setRange(-100000, 100000)
+        self.t0.setDecimals(1)
+        self.t0.setSuffix(" µs t0")
+        self.t0.setToolTip("emission time subtracted before λ = t/(252.78 L)")
+        self.per_segment = QtWidgets.QCheckBox("one curve per segment")
+        self.logy = QtWidgets.QCheckBox("log y")
+        for w in (QtWidgets.QLabel("x axis"), self.axis, self.t0,
+                  self.per_segment, self.logy):
+            row.addWidget(w)
+            if hasattr(w, "toggled"):
+                w.toggled.connect(self.draw)
+        self.axis.currentIndexChanged.connect(self.draw)
+        self.t0.editingFinished.connect(self.draw)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.figure = Figure(figsize=(5, 4), tight_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        lay.addWidget(NavigationToolbar2QT(self.canvas, self))
+        lay.addWidget(self.canvas, 1)
+        self.info = QtWidgets.QLabel("")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+
+    def set_file(self, handle):
+        self.handle = handle
+        self.dirty = True
+
+    def show_if_needed(self):
+        if self.dirty:
+            self.draw()
+
+    def draw(self):
+        if self.handle is None:
+            return
+        self.dirty = False
+        try:
+            self._draw()
+        except Exception as trouble:
+            self.info.setText("cannot draw: %s" % trouble)
+            self.canvas.draw_idle()
+
+    def _draw(self):
+        h = self.handle
+        mons = sorted(geo.monitors(h).items())
+        comps = geo.components(h)
+        where = {c["path"]: c["pos"] for c in comps}
+        segs = geo.segments(h)
+        self.figure.clear()
+        rows = max(1, len(mons)) + 1
+        notes = []
+        use_lambda = self.axis.currentIndex() == 1
+        ax_frames = self.figure.add_subplot(rows, 1, rows)
+        first_frame = None
+        for n, (name, path) in enumerate(mons):
+            ax = self.figure.add_subplot(rows, 1, n + 1)
+            d = geo.monitor_data(h, path)
+            dist = geo.source_distance(h, path, comps)
+            z = where.get(path, [np.nan]*3)[2]
+            label = "%s  (z = %.2f m from the sample%s)" % (
+                name, z, ", L = %.2f m from the moderator" % dist
+                if dist else "")
+            ax.set_title(label, fontsize=8, loc="left")
+            ax.set_ylabel("counts")
+            if "note" in d:
+                ax.text(0.5, 0.5, "%s: %s in this file" % (name, d["note"]),
+                        ha="center", va="center", transform=ax.transAxes,
+                        color="0.4")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                notes.append("%s: %s" % (label, d["note"]))
+                continue
+            edges = d["tof_edges"]
+            x = edges/1e3
+            if use_lambda:
+                if not dist:
+                    notes.append("%s: no flight path, shown in TOF" % name)
+                else:
+                    x = (edges - self.t0.value())/(geo.NEUTRON*dist)
+            if self.per_segment.isChecked() and d["kind"] == "histogram" \
+                    and len(segs) > 1:
+                frames = d["frame_times"]
+                for s in segs:
+                    take = (frames >= s["start"]) & (frames < s["stop"])
+                    if take.any():
+                        ax.stairs(d["signal"][take].sum(axis=0), x,
+                                  label="seg %s" % s["index"])
+                ax.legend(fontsize=6, ncol=4)
+            else:
+                ax.stairs(d["spectrum"], x)
+            if self.logy.isChecked():
+                ax.set_yscale("log")
+            ax.set_xlabel("λ (Å)" if use_lambda and dist else
+                          "time of flight (ms)", fontsize=8)
+            if d.get("per_frame") is not None and d.get("frame_times") \
+                    is not None and len(d["frame_times"]):
+                first_frame = d["frame_times"][0] if first_frame is None \
+                    else first_frame
+                t = (d["frame_times"] - first_frame)*1e-9
+                ax_frames.plot(t[:len(d["per_frame"])], d["per_frame"], ".",
+                               ms=2, label=name)
+            notes.append("%s: %s, total %.6g" % (name, d["kind"],
+                                                 d["total"]))
+        if not mons:
+            notes.append("no NXmonitor in this file")
+        if len(segs) > 1 and first_frame is not None:
+            for s in segs[1:]:
+                ax_frames.axvline((s["start"] - first_frame)*1e-9, color="k",
+                                  lw=0.5, alpha=0.4)
+        ax_frames.set_xlabel("time from the first frame (s); lines: segment "
+                             "boundaries", fontsize=8)
+        ax_frames.set_ylabel("counts per frame")
+        if ax_frames.get_legend_handles_labels()[0]:
+            ax_frames.legend(fontsize=7)
+        self.canvas.draw_idle()
+        self.info.setText("<small>%d NXmonitor: %s</small>" % (
+            len(mons), "<br>".join(notes)))

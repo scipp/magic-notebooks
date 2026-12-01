@@ -25,6 +25,39 @@ def read_source_from_nexus(f_nexus: str):
         )
     return dg_out
 
+DETECTOR_MODELS = ("abslogger", "analytical")
+
+
+def detector_model(f_nexus: str):
+    """Which McStas detector model wrote the events: "abslogger" or "analytical".
+
+    Two MAGiC instrument variants are in use (Nov 2026) and both stay:
+    * abslogger  - Union geometry of the blades, the events are written by
+      Union_abs_logger (A_abs_logger, B_abs_logger), banks A and B;
+    * analytical - the fast variant: an Arm called A_analytical computes the
+      absorption in the B4C layers analytically (straight rays, planar
+      trapezoidal blades) and a Monitor_nD (A_abs_logger, "list all") writes
+      the event list; bank A only, no cave monitor.
+    Both write the list under the same name (A_abs_logger_dat_list_p_x_y_z_
+    vx_vy_vz_t_U0) in the frame of arm_da, so the reading is the same; the model
+    is told by the components.  Returns None if neither is recognised.
+    """
+    with h5py.File(f_nexus, "r") as fid:
+        components = fid["entry1"]["instrument"]["components"]
+        short = {"_".join(k.split("_")[1:]): k for k in components.keys()}
+        if any(name.endswith("_analytical") for name in short):
+            return "analytical"
+        for name in ("A_abs_logger", "B_abs_logger"):
+            if name in short:
+                kind = components[short[name]]["Component_type"][()][0]
+                kind = kind.decode("ascii") if isinstance(kind, bytes) else str(kind)
+                if kind.startswith("Union_abs_logger"):
+                    return "abslogger"
+                if kind == "Monitor_nD":
+                    return "analytical"
+    return None
+
+
 def simulation_params_to_dict(f_nexus:str):
     d_simulation_param = {}
     
@@ -177,6 +210,12 @@ def read_detector_a_from_nexus(f_nexus: str):
                     ),
                 },
             )
+            if "U0" in l_param:
+                # pulse emission time of the event (s), k / 14 Hz: the
+                # converter takes the pulse of each event from here
+                da.coords["pulse_time"] = sc.array(
+                    dims=["event"], values=data_events[:, l_param.index("U0")],
+                    unit="s")
             da = da.group('detector_number')
             # da = da.rename_dims({'voxel_ID': 'detector_number'})
             dg_out["detector_a"] = da
@@ -272,6 +311,12 @@ def read_detector_b_from_nexus(f_nexus: str):
                     ),
                 },
             )
+            if "U0" in l_param:
+                # pulse emission time of the event (s), k / 14 Hz: the
+                # converter takes the pulse of each event from here
+                da.coords["pulse_time"] = sc.array(
+                    dims=["event"], values=data_events[:, l_param.index("U0")],
+                    unit="s")
             da = da.group('detector_number')
             # da = da.rename_dims({'voxel_ID': 'detector_number'})
             dg_out["detector_b"] = da
@@ -307,7 +352,33 @@ def read_monitor_2_from_nexus(f_nexus:str):
             },
         )
         dg_out["cave_monitor"] = da
+        return dg_out
 
+    # the analytical-detector instrument (Nov 2026) has no tof_egs2_1; its
+    # beam monitor is monitor_at_sample, a Monitor_nD "t" 3 mm before the
+    # sample (5 x 5 mm, time of flight in s)
+    with h5py.File(f_nexus, "r") as fid:
+        data = fid["entry1"]["data"]
+        keys = [k for k in data.keys()
+                if k.startswith("monitor_at_sample") and "TOF__s_" in data[k]]
+        if keys:
+            group = data[keys[0]]
+            short = {"_".join(k.split("_")[1:]): k
+                     for k in fid["entry1"]["instrument"]["components"].keys()}
+            position = fid["entry1"]["instrument"]["components"][
+                short["monitor_at_sample"]]["Position"][()] \
+                if "monitor_at_sample" in short else numpy.zeros(3)
+            da = sc.DataArray(
+                data=sc.array(dims=["counts"], values=group["data"][()],
+                              variances=group["errors"][()] ** 2),
+                coords={
+                    "position": sc.vector(value=position, unit="m"),
+                    "toa": sc.array(dims=["counts"],
+                                    values=group["TOF__s_"][()], unit="s"),
+                },
+            )
+            dg_out["cave_monitor"] = da
+            dg_out["cave_monitor_name"] = "monitor_at_sample"
     return dg_out
 
 
@@ -615,6 +686,10 @@ def read_data_component_to_dict(component, data_component):
         d_out = read_tof_to_dict(component, data_component)
     elif component_type == "Union_abs_logger_nD":
         d_out = read_union_abs_logger_to_dict(component, data_component)
+    elif "events" in data_component and "data" not in data_component:
+        # event list of a Monitor_nD (the analytic detector writes its
+        # events with Monitor_nD "list all"): no histogram to read
+        d_out = read_union_abs_logger_to_dict(component, data_component)
     else:
         d_out = read_common_to_dict(component, data_component)
     return d_out
@@ -649,7 +724,10 @@ def read_tof_to_dict(component, data_component):
 def read_union_abs_logger_to_dict(component, data_component):
     """Read info about events."""
     d_out = {}
-    d_out["events"] = data_component["events"][()]
+    # CHANGED (Nov 2026): the event list is read where it is used
+    # (read_detector_*); here only its shape - reading 1e7 x 9 values three
+    # times for the component positions cost ~10 s per file
+    d_out["events_shape"] = data_component["events"].shape
     return d_out
 
 

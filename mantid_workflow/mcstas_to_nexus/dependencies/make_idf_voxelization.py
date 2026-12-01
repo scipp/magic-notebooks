@@ -1,7 +1,7 @@
 """MAGiC instrument definition built from voxelization.py (plan section 100).
 
     python3 make_idf_voxelization.py --mcstas fe4o5_1.h5 \
-        --template coda_magic_999999_00016485.hdf --out MAGiC_Definition_vox.xml
+        --template coda_magic_999999_00028891.hdf --out MAGiC_Definition_vox.xml
 
 voxelization.py is the procedure that gives a detected neutron its detector ID
 (read_h5.py -> batch_convert.py write exactly those IDs when --geometry is NOT
@@ -34,7 +34,9 @@ import voxelization
 
 
 def bank_a(omega_deg):
-    return voxelization.DetectorA(omega_vs=np.radians(omega_deg), gamma_d=0.0)
+    # CODA 00029329 voxel map: reversed n_vs in the ID, voxel centres off the
+    # blade, equal-angle anode rows (voxelization.py docstring)
+    return voxelization.bank_a(np.radians(omega_deg))
 
 
 def bank_b(omega_deg):
@@ -49,7 +51,10 @@ def bank_b(omega_deg):
 def positions(det, pairs):
     count = 2*det.N_vs*det.N_a*det.N_c
     ids = np.arange(det.n_id_0, det.n_id_0 + count, dtype=np.int64)
-    if pairs == "plane":
+    if getattr(det, "coda_layout", False):
+        pos = det.calc_xyz_by_id(
+            ids, placement="plane" if pairs == "plane" else "centre").T
+    elif pairs == "plane":
         pos = det.calc_xyz_by_id(ids).T
     else:
         n_vs, n_a, n_c = det._calc_n_vsac_by_id(ids)
@@ -74,6 +79,8 @@ def positions(det, pairs):
     height = float(np.mean(((det.a_t + (det.b_t - det.a_t)*xc)
                             - (det.a_b + (det.b_b - det.a_b)*xc))/det.N_a))
     width = float(abs(det.delta_gamma_vs)/2*(det.r_d + 0.5*det.r_vs))
+    if getattr(det, "coda_layout", False):
+        width = float(det.w_0 + 0.5*det.r_vs*np.sin(0.5*abs(det.delta_gamma_vs)))
     return ids, pos, np.array([width, abs(height), depth])
 
 
@@ -94,7 +101,9 @@ def main(argv=None):
     parser.add_argument("--mcstas", help="a McStas .h5, for the casette omegas")
     parser.add_argument("--omega-a", type=float)
     parser.add_argument("--omega-b", type=float)
-    parser.add_argument("--pairs", choices=("plane", "centre"), default="plane")
+    parser.add_argument("--pairs", choices=("plane", "centre"), default=None,
+                        help="default: bank A at the CODA voxel centres, bank B "
+                             "on the plane (unchanged)")
     parser.add_argument("--template", help="CODA file, for the monitors")
     parser.add_argument("--source-z", type=float, default=-154.4988)  # section 110: the McStas moderator-to-sample distance
     parser.add_argument("--no-bank-b", action="store_true")
@@ -118,9 +127,10 @@ def main(argv=None):
             print("bank B left out%s" % ("" if args.no_bank_b else
                   " - no B_casette_omega (give --mcstas with bank B, or --omega-b)"))
             continue
+        pairs = args.pairs or ("centre" if letter == "A" else "plane")
         print("bank %s, omega_vs %.3f deg, pairs at the %s, reference angle 0"
-              % (letter, omega[letter], args.pairs))
-        ids, pos, size = positions(maker(omega[letter]), args.pairs)
+              % (letter, omega[letter], pairs))
+        ids, pos, size = positions(maker(omega[letter]), pairs)
         banks.append({"name": "magic_detector_%s" % letter.lower(), "ids": ids,
                       "pos": pos, "size": size, "source": "voxelization.py"})
         MAGIC.describe_bank(banks[-1])

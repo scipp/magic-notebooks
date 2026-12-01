@@ -185,13 +185,22 @@ def resolve_path(handle, group, path):
     return group[path]
 
 
-def total_transform(handle, group, verbose=False):
+def transform_from_node(handle, node, parent=None):
+    """4x4 matrix of the depends_on chain that starts at transformation node."""
+    return total_transform(handle, None, start=node, parent=parent)
+
+
+def total_transform(handle, group, verbose=False, start=None, parent=None):
     """Full local -> laboratory 4x4 matrix of a component (follows depends_on)."""
     matrix = np.eye(4)
-    if "depends_on" not in group:
-        return matrix
-    node = resolve_path(handle, group, group["depends_on"][()])
-    parent = group
+    if start is not None:
+        node = start
+        parent = node.parent if parent is None else parent
+    else:
+        if "depends_on" not in group:
+            return matrix
+        node = resolve_path(handle, group, group["depends_on"][()])
+        parent = group
     guard = 0
     while node is not None:
         step = transformation_matrix(node)
@@ -719,7 +728,26 @@ def collect_monitors(handle, entry, inst):
             try:
                 pos = component_position(handle, obj)
             except Exception:                              # noqa: BLE001
-                continue
+                # CHANGED (CODA 00029329): the file writer names the group
+                # MISSING_ESSCONFIG_cave_beam_monitor but its depends_on points
+                # to .../cave_beam_monitor/transformations/...; follow the same
+                # transformation inside the group that exists
+                pos = None
+                target = str(decode(obj["depends_on"][()])) if "depends_on" in obj else ""
+                tail = target.split("/transformations/", 1)
+                if len(tail) == 2 and "transformations" in obj \
+                        and tail[1] in obj["transformations"]:
+                    try:
+                        pos = apply_transform(transform_from_node(
+                            handle, obj["transformations"][tail[1]]),
+                            np.zeros((1, 3)))[0]
+                        print("  monitor %s: depends_on %s is not in the file, "
+                              "used %s/transformations/%s" % (name, target, name, tail[1]))
+                    except Exception:                      # noqa: BLE001
+                        pos = None
+                if pos is None:
+                    print("  monitor %s: position not found - left out of the IDF" % name)
+                    continue
             mon_id = None
             if "detector_id" in obj:
                 mon_id = int(np.asarray(obj["detector_id"][()]).ravel()[0])

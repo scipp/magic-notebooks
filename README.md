@@ -6,6 +6,8 @@ This repository contains two independent workflows for processing MAGiC data:
   applications, and their Python modules.
 - [`mantid_workflow/`](mantid_workflow/) converts McStas output to NeXus and
   reduces NeXus files with Mantid. See its [workflow guide](mantid_workflow/README.md).
+- [`mantid_gui/`](mantid_gui/) contains the desktop GUI for NeXus inspection,
+  conversion, and reduction. See its [README](mantid_gui/README.md).
 - [`assets/`](assets/) contains reference figures and detector documentation.
 
 ## Scipp

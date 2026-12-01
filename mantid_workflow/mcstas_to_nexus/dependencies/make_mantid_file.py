@@ -91,6 +91,11 @@ def link_event_groups(handle, entry_name="entry"):
         if path.count("/") - 2 == 0:
             continue                                   # already at the top level
         name = path.rsplit("/", 1)[-1]
+        if name == "data":
+            # CHANGED (CODA 00029329): the events are now magic_detector_X/data;
+            # every bank would link as 'data' and only the first would load.
+            # Link it under the name the older layout used.
+            name = path.rsplit("/", 2)[-2] + "_event_data"
         if name in entry:
             continue
         entry[name] = handle[path]
