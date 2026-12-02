@@ -78,9 +78,71 @@ window is built when it is first opened).
   **show peaks**) and listed in the **Peaks** tab below the 3D view: bank,
   segment, ω, A, γ, ν, TOF, net, z. The table sorts by any column. A click
   on a row shows that segment with a TOF window around the peak.
-  **Export…** writes the list as CSV, the input of the indexing to come.
+  **Export…** writes the list as CSV (with hkl once indexed).
   On the same file the reduction finds the same peaks, apart from those
   outside its time window (`tests/test_same_peaks.py`).
+
+  **Indexing** (Dec 2026): select peaks in the table (Ctrl/Shift), right
+  click → **Index selected peaks…** (or **Index all peaks…**). The window
+  (`index_dialog.py`; the work is `laue_index.py`, numpy and scipy, next to
+  `detector_peaks.py`) takes (γ, ν, raw TOF), L2 of the peak's voxels and ω
+  of its segment. It needs no Mantid.
+  - **Unit cell**, optional. A blank b, c or angle is filled from the
+    system: a alone is cubic, a and c are tetragonal (hexagonal with γ 120).
+    **centring** limits the reflections GetUB matches.
+  - **Orientation**, optional: hkl along the beam and hkl up at ω = 0, or a
+    UB typed in or loaded (**Load…/Save…**, JSON).
+  - **GetUB**:
+    - no cell: the 1D FFT search (Steller et al. 1997, as Mantid's
+      FindUBUsingFFT and DIALS) over the real-space edges *cell edge
+      from … to*, then the reduced cell. **Possible cells…** lists every
+      Bravais lattice that fits (Le Page; as ShowPossibleCells) and switches
+      to the chosen one;
+    - a cell: pairs of peaks matched to pairs of reflections by length and
+      angle, as FindUBUsingLatticeParameters;
+    - a cell and hkl beam/up: that orientation.
+  - **RefUB**: least squares in what is measured, the direction (σ angle)
+    and the TOF (σ TOF) of each indexed peak, not in Q. The orientation is
+    always refined. On request also the cell (with the constraints of its
+    system), t0, L1, the sample offset and the q vectors. Each comes with
+    an esd. L1 and the cell lengths cannot both be refined: in TOF only
+    λ = C t / L is measured, so they are one parameter. The t0 slope (from
+    the choppers) acts as an effective L1 and is refined through it.
+  - Indexing goes by direction. In TOF Laue λ is measured worse than the
+    angle (pulse, t0), so a peak belongs to the node it points at:
+    - after scaling |Q| to the node, every index must lie within the **hkl
+      tolerance** (0.15);
+    - |Q| may differ by the **|Q| tolerance** (3 %);
+    - 0 gives Mantid's IndexPeaks test.
+  - **use λ from … to** (0.3–20 Å): peaks outside are not used. A raw TOF
+    below t0 (λ < 0) is the previous pulse; **unwrap below** moves such
+    times one frame on.
+  - The beam runs along +z at the sample by default. **beam from the source
+    position** uses source → sample instead, as Mantid does (0.24° off z on
+    MAGiC). On the McStas files, +z fits better.
+  - **Twins**: **Add domain** looks for a second orientation of the same
+    cell among the peaks not indexed. Each peak goes to the domain that
+    indexes it best (the table gets a *domain* column). The log gives the
+    twin law (angle, axis [uvw]).
+  - **Modulation** (incommensurate, e.g. magnetic): up to three q (rlu),
+    **max order**, **cross terms**, as Mantid's IndexPeaks. **Find q** takes
+    the offsets of the peaks off the lattice; the satellites have their own
+    tolerance. The table gets m1…m3.
+  - **Apply to these peaks / to all peaks** writes hkl (m, domain), Δhkl,
+    Δangle, ΔTOF/TOF, λ and d into the table. The table also offers **Clear
+    hkl**.
+
+  UB convention: Q = kf − ki = 2π R U B (hkl + m q), B of Busing & Levy (as
+  Mantid's UB), R = rotation ω about +y. With Mantid's default
+  `Q.convention = Inelastic` the same hkl go with −UB.
+  Checked on the simulated files:
+  - Fe4O5 (12 segments): GetUB without a cell on one segment → C-centred
+    orthorhombic 2.89 × 9.80 × 12.59 Å in 0.7 s. With that UB, 833 of the
+    853 peaks with λ in range index over all segments (rms 0.14°, ΔTOF/TOF
+    0.4 %).
+  - NaCl: F-centred cubic. There every reflection is split by the choppers
+    into sub-peaks up to ±5 % apart in λ; with a |Q| tolerance of 6 % all
+    are indexed.
 
   Simulated files: when the converter drew more events than McStas had
   rays (`--events-per-weight` too high; it warns "more than 3 draws per

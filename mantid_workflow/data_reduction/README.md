@@ -23,6 +23,16 @@ shift the time of flight of every file after the first one. t0 comes from the
 choppers in each file (default, `--t0 chopper`) or from the command line
 (`--t0 X --t0-slope C`).
 
+Next to `magic_workflow.py` are modules that need only numpy, scipy and
+h5py. The NeXus window of the GUI uses them too:
+- `detector_peaks.py`: the peak search in (γ, ν, TOF);
+- `chopper_t0.py`: t0(λ) from the pulse-shaping choppers;
+- `laue_index.py`: GetUB (FFT or a given cell), possible cells, and RefUB
+  in detector space with twins and modulation vectors. See
+  `mantid_gui/README.md`, Indexing. The workflow does not call it yet.
+
+Tests without Mantid: `python -m pytest tests`.
+
 ## 2. Usage
 
 ```bash
