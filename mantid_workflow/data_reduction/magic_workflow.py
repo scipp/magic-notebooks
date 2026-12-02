@@ -185,6 +185,9 @@ PEAK_SPACE = "q"            # --peak-space q|detector: where step 4 looks for
                             # same LeanElasticPeak table either way
 DET_PIXEL = detector_peaks.PIXEL_DEG    # --det-pixel DEG, gamma and nu bins
 DET_TOF_STEP = detector_peaks.TOF_STEP  # --det-tof-step X, dt/t of the TOF bins
+DET_MIN_NET = 0.0           # --det-min-net N: a peak needs N counts above the
+                            # background (a near-zero background makes z large
+                            # for a handful of events)
 PEAK_DISTANCE = 0.25        # --peak-distance, A-1: FindPeaksMD merges peaks
                             # closer than this.  Mantid's default is 0.1, and a
                             # MAGiC peak is a streak about 0.3 A-1 long along
@@ -1625,9 +1628,18 @@ def _detector_picture(tag, state, chunk=40000):
     flat = np.full(total, -1, dtype=np.int64)
     flat[rows] = flat_rows
     n_pixels = shape[0]*shape[1]
-    lo = max(float(data.getTofMin()), 1.0)
-    hi = float(data.getTofMax())
-    params = "%.10g,%.10g,%.10g" % (lo, -DET_TOF_STEP, hi)
+    # the RAW time of flight, binned exactly as the NeXus window bins it:
+    # the search must not depend on t0.  Step 3 took run_t0 off, so the bin
+    # edges are the raw ones minus t0, given to Rebin one by one (faster
+    # than shifting every block back with ChangeBinOffset); t0 is used
+    # again only for Q
+    t0 = float(run_t0(state) or 0.0)
+    hi = max(detector_peaks.FRAME_US, float(data.getTofMax()) + t0)
+    raw_edges = detector_peaks.tof_edges(detector_peaks.TOF_START, hi,
+                                         DET_TOF_STEP)
+    shifted = raw_edges - t0
+    params = ",".join("%.6f,%.6f" % (a, b - a) for a, b in
+                      zip(shifted[:-1], shifted[1:])) + ",%.6f" % shifted[-1]
     image = None
     tmp = "__%s_det_block" % PREFIX
     first, last = int(rows.min()), int(rows.max())
@@ -1641,7 +1653,7 @@ def _detector_picture(tag, state, chunk=40000):
               PreserveEvents=False)
         block = mtd[tmp].extractY()
         if image is None:
-            edges = np.array(mtd[tmp].readX(0), dtype=float)
+            edges = np.array(mtd[tmp].readX(0), dtype=float) + t0
             image = np.zeros((n_pixels, block.shape[1]))
         image += detector_peaks.project(flat[start:stop + 1], block, n_pixels)
     if tmp in mtd:
@@ -1653,7 +1665,7 @@ def _detector_picture(tag, state, chunk=40000):
         mean_l2 = np.where(hits > 0, sum_l2/np.maximum(hits, 1), np.nan)
     return dict(image=image.reshape(shape + (-1,)),
                 covered=(hits > 0).reshape(shape), edges=edges, corner=corner,
-                l2=mean_l2.reshape(shape), shape=shape)
+                l2=mean_l2.reshape(shape), shape=shape, t0=t0)
 
 
 def _detector_peaks(tag, state):
@@ -1670,17 +1682,16 @@ def _detector_peaks(tag, state):
     tick("%d x %d pixels x %d TOF bins, %.0f events, %.1f s"
          % (pic["shape"][0], pic["shape"][1], pic["image"].shape[2],
             pic["image"].sum(), time.time() - started))
-    out = detector_peaks.find_peaks(pic["image"], pic["covered"],
-                                    wanted=(MIN_PEAKS, MAX_PEAKS))
-    say("   %-14s ladder (z: peaks): %s" % ("", "  ".join(
-        "%g:%d" % (t, out["found"][t]) for t in sorted(out["found"]))))
-    gamma, nu, tof = detector_peaks.to_angles(out["centre"], pic["corner"],
-                                              DET_PIXEL, pic["edges"])
-    ig = np.clip(np.rint(out["centre"][:, 0]).astype(int), 0,
-                 pic["shape"][0] - 1)
-    inu = np.clip(np.rint(out["centre"][:, 1]).astype(int), 0,
-                  pic["shape"][1] - 1)
-    l2 = pic["l2"][ig, inu]
+    out = detector_peaks.search(pic["image"], pic["covered"], pic["corner"],
+                                DET_PIXEL, pic["edges"],
+                                wanted=(MIN_PEAKS, MAX_PEAKS),
+                                min_net=DET_MIN_NET)
+    say("   %-14s ladder (z: peaks%s): %s" % (
+        "", ", net >= %g" % DET_MIN_NET if DET_MIN_NET else "", "  ".join(
+            "%g:%d" % (t, out["found"][t]) for t in sorted(out["found"]))))
+    gamma, nu, raw = out["gamma"], out["nu"], out["tof"]
+    tof = raw - pic["t0"]           # from the moderator, as step 3 has it
+    l2 = pic["l2"][out["ig"], out["inu"]]
     l2 = np.where(np.isfinite(l2), l2, np.nanmean(pic["l2"]))
     convention = "Inelastic"
     try:
@@ -1705,9 +1716,8 @@ def _detector_peaks(tag, state):
             pass
         table.addPeak(peak)
     counts = np.asarray(out["net"], dtype=float)
-    t0 = float(run_t0(state) or 0.0)
     state.update(peaks=peaks, q=q, counts=counts, density=out["z_min"],
-                 det_peaks=dict(gamma=gamma, nu=nu, tof=tof + t0, lam=lam,
+                 det_peaks=dict(gamma=gamma, nu=nu, tof=raw, lam=lam,
                                 z=out["z"], net=counts))
     if len(q) == 0:
         say("   %-14s NO PEAKS above z = %g in detector space" % ("",
@@ -4356,7 +4366,10 @@ Several NeXus files at once; one normalisation file for all of them.
                        to Q for the indexing.  Easy to check on the detector
                        view; the angles do not depend on t0 or L1
   --det-pixel DEG      --peak-space detector: gamma and nu bin (default 0.5)
-  --det-tof-step X     --peak-space detector: TOF bin dt/t (default 0.004)
+  --det-tof-step X     --peak-space detector: TOF bin dt/t of the RAW time
+                       of flight, from 1 ms (default 0.004)
+  --det-min-net N      --peak-space detector: counts above the background a
+                       peak needs (default 0)
   --peak-distance X    FindPeaksMD merges peaks closer than this, A-1
                                                            (default 0.25)
   --min-coverage X     reject a reflection cut below this   (default 0.6)
@@ -4400,6 +4413,7 @@ def parse(argv):
     global RUNS, NORMALISATION, SYSTEM, IDF, BANK_GAMMA, T0, AUTO, KEEP_MD
     global T0_SLOPE, T0_MODE, MODERATOR_LAG
     global T0_SOURCE, BANK, PEAK_DISTANCE, PEAK_SPACE, DET_PIXEL, DET_TOF_STEP
+    global DET_MIN_NET
     global OUTPUT, TWO_THETA_MIN, LAMBDA_BAND, PEAK_SIGMAS, MIN_COVERAGE
     global PEAK_SIGMAS_R, PEAK_SIGMAS_T
     global PEAK_SIGMAS_AUTO, NORM_MODEL
@@ -4564,6 +4578,8 @@ def parse(argv):
                 DET_PIXEL = float(value)
             elif key == "det-tof-step":
                 DET_TOF_STEP = float(value)
+            elif key == "det-min-net":
+                DET_MIN_NET = float(value)
             elif key == "min-coverage":
                 MIN_COVERAGE = float(value)
             elif key == "index-peaks":

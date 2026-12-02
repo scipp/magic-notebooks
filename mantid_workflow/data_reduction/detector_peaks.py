@@ -28,6 +28,11 @@ SEARCH = (5, 5, 5)          # two maxima closer than this are one peak
 BACKGROUND = (15, 15, 15)   # the window of the local background
 CENTROID = (2, 2, 3)        # half-window of the centroid, in bins
 Z_LADDER = (5.0, 7.0, 10.0, 14.0, 20.0, 30.0, 50.0)   # significance ladder
+TOF_START = 1000.0          # us: the first TOF bin edge.  The bins are the
+                            # same for every caller (reduction and NeXus
+                            # window), on the RAW time of flight: the search
+                            # does not depend on t0
+FRAME_US = 1.0e6/14.0       # the ESS frame
 
 
 def angles(x, y, z):
@@ -152,15 +157,22 @@ def centroids(image, level, idx, half=CENTROID):
     return out, net, gross
 
 
-def find_peaks(image, covered, ladder=Z_LADDER, wanted=(150, 800)):
+def find_peaks(image, covered, ladder=Z_LADDER, wanted=(150, 800),
+               min_net=0.0):
     """Search one run.  image: (n_gamma, n_nu, n_tof) counts; covered:
     (n_gamma, n_nu), True where the bank has a voxel.
 
     Every threshold of the ladder is tried on the same significance map (that
     is cheap: the map is computed once), and the loosest one whose number of
     peaks lies in wanted is taken - as the density ladder of FindPeaksMD.
+
+    min_net: a peak needs at least this many counts above the background in
+    its centroid window.  On a background near zero (simulations) z is large
+    for a handful of events, so z alone does not separate weak peaks from
+    noise; the net count does.
+
     Returns dict(index, centre, net, gross, z, z_min, found), where found maps
-    each threshold to its number of peaks.
+    each threshold to its number of peaks (those with net >= min_net).
     """
     image = np.asarray(image, dtype=float)
     covered = np.asarray(covered, dtype=bool)
@@ -168,6 +180,10 @@ def find_peaks(image, covered, ladder=Z_LADDER, wanted=(150, 800)):
     z = significance(image, level, covered)
     every = local_maxima(z, min(ladder))
     values = z[tuple(every.T)] if len(every) else np.zeros(0)
+    centre, net, gross = centroids(image, level, every)
+    strong = net >= min_net
+    every, values = every[strong], values[strong]
+    centre, net, gross = centre[strong], net[strong], gross[strong]
     found = {t: int((values >= t).sum()) for t in ladder}
     usable = [t for t in sorted(ladder) if wanted[0] <= found[t] <= wanted[1]]
     if usable:
@@ -175,10 +191,26 @@ def find_peaks(image, covered, ladder=Z_LADDER, wanted=(150, 800)):
     else:
         z_min = min(ladder, key=lambda t: abs(found[t] - wanted[1]))
     keep = values >= z_min
-    idx = every[keep]
-    centre, net, gross = centroids(image, level, idx)
-    return dict(index=idx, centre=centre, net=net, gross=gross,
-                z=values[keep], z_min=z_min, found=found, level=level)
+    return dict(index=every[keep], centre=centre[keep], net=net[keep],
+                gross=gross[keep], z=values[keep], z_min=z_min, found=found,
+                level=level)
+
+
+def search(image, covered, corner, pixel, edges, ladder=Z_LADDER,
+           wanted=(150, 800), min_net=0.0):
+    """find_peaks + to_angles: the one search the reduction and the NeXus
+    window both call.  edges: the TOF bin edges of image (raw TOF, us).
+    Adds gamma, nu, tof (us) and the integer picture pixel (ig, inu) of each
+    peak to the result of find_peaks."""
+    out = find_peaks(image, covered, ladder, wanted, min_net)
+    out["gamma"], out["nu"], out["tof"] = to_angles(out["centre"], corner,
+                                                    pixel, edges)
+    shape = np.asarray(image).shape
+    out["ig"] = np.clip(np.rint(out["centre"][:, 0]).astype(int), 0,
+                        shape[0] - 1)
+    out["inu"] = np.clip(np.rint(out["centre"][:, 1]).astype(int), 0,
+                         shape[1] - 1)
+    return out
 
 
 def to_angles(centre, corner, pixel, edges):

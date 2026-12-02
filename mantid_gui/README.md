@@ -64,6 +64,29 @@ window is built when it is first opened).
   3D view; the plain wheel zooms) sets the alpha of the weakest voxels, rising
   to 1 for the strongest, which are drawn last; **see through** switches the
   depth test off, so strong peaks deep in the detector show through.
+  **Peaks in (γ, ν, TOF)** (Dec 2026): **Find peaks** searches the selected
+  banks and segments (none selected = all), each segment on its own at its
+  bank angle, with the search of the reduction (`detector_peaks.py`, the same
+  as `magic_workflow.py --peak-space detector`). Parameters:
+  - **pixel**: γ/ν bin; the depth is summed;
+  - **TOF dt/t**: logarithmic bins of the *raw* TOF from 1 ms to the end of
+    the frame, without t0 or unwrapping;
+  - **threshold z**: empty = the ladder 5…50;
+  - **min net**: counts above the background a peak needs.
+
+  The peaks are drawn in 3D (cyan; the one selected in the table red;
+  **show peaks**) and listed in the **Peaks** tab below the 3D view: bank,
+  segment, ω, A, γ, ν, TOF, net, z. The table sorts by any column. A click
+  on a row shows that segment with a TOF window around the peak.
+  **Export…** writes the list as CSV, the input of the indexing to come.
+  On the same file the reduction finds the same peaks, apart from those
+  outside its time window (`tests/test_same_peaks.py`).
+
+  Simulated files: when the converter drew more events than McStas had
+  rays (`--events-per-weight` too high; it warns "more than 3 draws per
+  McStas event"), each ray is copied many times. A few rays then look like a
+  peak and z is far too high. Raise **min net**, or convert with fewer events
+  per weight.
 - **3D** (tab next to Values/Plot/Attributes, opened when NXinstrument is
   selected): the components from their NXtransformations chains (origin =
   sample, z along the beam), the beam line through them, and the banks at the

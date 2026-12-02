@@ -1,6 +1,11 @@
 """The 3D instrument view, the Detectors tab and the Monitors tab of the
 NeXus window.  They read the file with h5py through nexus_geometry.py; the
 3D drawing is view3d.py (OpenGL via pyqtgraph, or matplotlib)."""
+import csv
+import os
+import sys
+import time
+
 import numpy as np
 
 from qt_compat import QtCore, QtWidgets
@@ -25,6 +30,85 @@ CLASS_COLOUR = {
     "NXflipper": (0.9, 0.5, 0.9, 1), "NXdetector": (0.3, 0.8, 1.0, 1),
 }
 BANK_COLOUR = [(0.3, 0.75, 1.0, 0.35), (1.0, 0.6, 0.3, 0.35)]
+
+
+# the peak search is shared with the reduction (magic_workflow.py
+# --peak-space detector): numpy and scipy only
+WORKFLOW_DIR = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "mantid_workflow",
+    "data_reduction"))
+if WORKFLOW_DIR not in sys.path:
+    sys.path.insert(0, WORKFLOW_DIR)
+import detector_peaks  # noqa: E402
+
+PEAK_COLUMNS = ["bank", "segment", "omega", "a", "gamma", "nu", "tof_ms",
+                "net", "z"]
+
+
+def search_peaks(handle, bank_path, seg=None, pixel=detector_peaks.PIXEL_DEG,
+                 step=detector_peaks.TOF_STEP, z_min=None, min_net=0.0):
+    """Peaks of one bank in one segment, in (gamma, nu, TOF).
+
+    gamma and nu are those of the voxels at the bank angle of the segment
+    (bank_positions with its pick), TOF the raw event_time_offset (no t0, no
+    unwrapping), in logarithmic bins from detector_peaks.TOF_START to the end
+    of the frame - the bins magic_workflow.py --peak-space detector uses.
+    z_min None = the ladder of detector_peaks.find_peaks.  Returns a dict of
+    arrays (gamma, nu, tof, net, z, xyz: mean position of the voxels of the
+    peak's picture pixel) and the search figures (z_min, found, events).
+    """
+    xyz, _ = geo.bank_positions(handle, bank_path, geo.pick_for(seg))
+    gamma, nu = detector_peaks.angles(xyz[:, 0], xyz[:, 1], xyz[:, 2])
+    flat, shape, corner = detector_peaks.pixel_map(gamma, nu, pixel)
+    n_pixels = shape[0]*shape[1]
+    edges = detector_peaks.tof_edges(detector_peaks.TOF_START,
+                                     detector_peaks.FRAME_US, step)
+    picture = geo.bank_picture(handle, bank_path, seg, flat, edges)
+    image = np.zeros((n_pixels, len(edges) - 1))
+    image[:len(picture)] = picture
+    image = image.reshape(shape + (len(edges) - 1,))
+    used = flat >= 0
+    hits = np.bincount(flat[used], minlength=n_pixels)
+    covered = (hits > 0).reshape(shape)
+    ladder = detector_peaks.Z_LADDER if z_min is None else (float(z_min),)
+    out = detector_peaks.search(image, covered, corner, pixel, edges,
+                                ladder=ladder, min_net=min_net)
+    mean = np.column_stack([
+        np.bincount(flat[used], weights=xyz[used, k], minlength=n_pixels)
+        for k in range(3)])/np.maximum(hits, 1)[:, None]
+    return dict(gamma=out["gamma"], nu=out["nu"], tof=out["tof"],
+                net=out["net"], z=out["z"],
+                xyz=mean[out["ig"]*shape[1] + out["inu"]], z_min=out["z_min"],
+                found=out["found"], events=float(image.sum()),
+                step=float(edges[1]/edges[0] - 1.0))
+
+
+class _SortItem(QtWidgets.QTableWidgetItem):
+    """A table cell shown as text and sorted by its number."""
+
+    def __init__(self, text, number):
+        super().__init__(text)
+        self.number = number
+
+    def __lt__(self, other):
+        if isinstance(other, _SortItem) and self.number is not None and \
+                other.number is not None:
+            return self.number < other.number
+        return self.text() < other.text()
+
+
+def write_peaks(name, peaks, source=""):
+    """The found peaks as CSV: one row per peak, TOF raw (no t0)."""
+    with open(name, "w", newline="", encoding="utf-8") as f:
+        out = csv.writer(f)
+        out.writerow(["file", "bank", "segment", "omega_deg", "a_deg", "b_deg",
+                      "flip", "gamma_deg", "nu_deg", "tof_us", "net", "z"])
+        for p in peaks:
+            out.writerow([source, p["bank"], "" if p["segment"] is None
+                          else p["segment"]] +
+                         ["%.6g" % p[k] for k in ("omega", "a", "b", "flip",
+                                                  "gamma", "nu", "tof", "net",
+                                                  "z")])
 
 
 def fill_segments(box, segments, allow_all=True):
@@ -151,6 +235,8 @@ class DetectorsTab(QtWidgets.QWidget):
         self.segs = []
         self.dirty = True
         self.hist = None                 # (edges µs, counts) of last draw
+        self.peaks = []                  # one dict per found peak
+        self.selected_peak = None        # its index in self.peaks
         outer = QtWidgets.QHBoxLayout(self)
         outer.setContentsMargins(2, 2, 2, 2)
 
@@ -230,6 +316,57 @@ class DetectorsTab(QtWidgets.QWidget):
         go.setStyleSheet("font-weight: bold; padding: 4px;")
         go.clicked.connect(self.draw)
         sl.addWidget(go)
+
+        sl.addWidget(QtWidgets.QLabel("<b>peaks</b> in (γ, ν, TOF)"))
+        pform = QtWidgets.QFormLayout()
+        self.peak_pixel = QtWidgets.QDoubleSpinBox()
+        self.peak_pixel.setRange(0.05, 5.0)
+        self.peak_pixel.setSingleStep(0.05)
+        self.peak_pixel.setValue(detector_peaks.PIXEL_DEG)
+        self.peak_pixel.setSuffix(" °")
+        self.peak_pixel.setToolTip("bin in γ and ν (the depth is summed)")
+        pform.addRow("pixel", self.peak_pixel)
+        self.peak_step = QtWidgets.QDoubleSpinBox()
+        self.peak_step.setRange(0.0005, 0.05)
+        self.peak_step.setDecimals(4)
+        self.peak_step.setSingleStep(0.001)
+        self.peak_step.setValue(detector_peaks.TOF_STEP)
+        self.peak_step.setToolTip("TOF bin dt/t (logarithmic bins)")
+        pform.addRow("TOF dt/t", self.peak_step)
+        self.peak_z = QtWidgets.QLineEdit()
+        self.peak_z.setPlaceholderText("auto")
+        self.peak_z.setToolTip(
+            "significance threshold (sum - background)/√background;\n"
+            "auto: the loosest of z = 5 … 50 giving 150 - 800 peaks")
+        pform.addRow("threshold z", self.peak_z)
+        self.peak_net = QtWidgets.QDoubleSpinBox()
+        self.peak_net.setRange(0, 1e9)
+        self.peak_net.setDecimals(0)
+        self.peak_net.setSingleStep(10)
+        self.peak_net.setToolTip(
+            "counts above the background a peak needs.  With a background\n"
+            "near zero (simulations) z is large for a handful of events,\n"
+            "so z alone does not separate weak peaks from noise")
+        pform.addRow("min net", self.peak_net)
+        self.show_peaks = QtWidgets.QCheckBox("show peaks")
+        self.show_peaks.setChecked(True)
+        self.show_peaks.setToolTip("cyan: the found peaks in the TOF window "
+                                   "of the segments drawn; red: the one "
+                                   "selected in the table")
+        self.show_peaks.toggled.connect(self.draw)
+        pform.addRow("", self.show_peaks)
+        sl.addLayout(pform)
+        prow = QtWidgets.QHBoxLayout()
+        self.find = QtWidgets.QPushButton("Find peaks")
+        self.find.setToolTip("search the selected banks and segments (none "
+                             "selected = all), each segment on its own")
+        self.find.clicked.connect(self.find_peaks)
+        self.export = QtWidgets.QPushButton("Export…")
+        self.export.setToolTip("the peak table as CSV")
+        self.export.clicked.connect(self.export_peaks)
+        prow.addWidget(self.find)
+        prow.addWidget(self.export)
+        sl.addLayout(prow)
         outer.addWidget(side)
 
         # ---- right: 3D + colour bar, spectrum below
@@ -255,10 +392,29 @@ class DetectorsTab(QtWidgets.QWidget):
         self.figure = Figure(figsize=(5, 2), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         bl.addWidget(self.canvas, 1)
+        self.lower = QtWidgets.QTabWidget()
+        self.lower.addTab(below, "Spectrum")
+        self.table = QtWidgets.QTableWidget(0, len(PEAK_COLUMNS))
+        self.table.setHorizontalHeaderLabels(
+            ["bank", "segment", "ω", "A", "γ (°)", "ν (°)", "TOF (ms)",
+             "net", "z"])
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(
+            QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.itemSelectionChanged.connect(self._peak_selected)
+        self.lower.addTab(self.table, "Peaks")
+        lower = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(lower)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.lower, 1)
         self.info = QtWidgets.QLabel("")
         self.info.setWordWrap(True)
-        bl.addWidget(self.info)
-        split.addWidget(below)
+        ll.addWidget(self.info)
+        split.addWidget(lower)
         split.setSizes([560, 230])
         outer.addWidget(split, 1)
         self.span = None
@@ -269,6 +425,9 @@ class DetectorsTab(QtWidgets.QWidget):
         self.handle, self.path = handle, path
         self.dirty = True
         self.hist = None
+        self.peaks = []
+        self.selected_peak = None
+        self._fill_table()
         self.banks.clear()
         bank_paths = geo.banks(handle) if handle is not None else {}
         for name, p in sorted(bank_paths.items()):
@@ -401,6 +560,9 @@ class DetectorsTab(QtWidgets.QWidget):
         else:
             self.bar_fig.clear()
             self.bar_canvas.draw_idle()
+        shown = self._draw_peaks(paths, segs, tof)
+        if shown is not None:
+            lines.append(shown)
         self.scene.points(np.zeros((1, 3)), color=(1, 1, 1, 1), size=8)
         self.scene.show_all()
         if hist_total is not None:
@@ -410,6 +572,155 @@ class DetectorsTab(QtWidgets.QWidget):
                           "White dot = sample. Backend: %s.</small>" % (
                               "; ".join(lines), segtext, tof[0]/1e3,
                               tof[1]/1e3, view3d.BACKEND))
+
+    # ---- peaks
+    def _selection(self):
+        paths = [i.data(QtCore.Qt.UserRole) for i in
+                 self.banks.selectedItems()]
+        picked = sorted(i.data(QtCore.Qt.UserRole) for i in
+                        self.segments.selectedItems())
+        segs = [self.segs[k] for k in picked] if picked else \
+            (self.segs or [None])
+        return paths, segs
+
+    def find_peaks(self):
+        if self.handle is None or self.banks.count() == 0:
+            return
+        try:
+            z_min = float(self.peak_z.text()) if self.peak_z.text().strip() \
+                else None
+        except ValueError:
+            self.info.setText("threshold z: a number, or empty for auto")
+            return
+        paths, segs = self._selection()
+        started = time.time()
+        found, notes = [], []
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for path in paths:
+                for seg in segs:
+                    out = search_peaks(self.handle, path, seg,
+                                       self.peak_pixel.value(),
+                                       self.peak_step.value(), z_min,
+                                       self.peak_net.value())
+                    bank = path.split("/")[-1]
+                    for k in range(len(out["tof"])):
+                        found.append(dict(
+                            bank=bank, path=path,
+                            segment=None if seg is None else seg["index"],
+                            omega=np.nan if seg is None else
+                            seg.get("omega", np.nan),
+                            a=np.nan if seg is None else seg.get("a", np.nan),
+                            b=np.nan if seg is None else seg.get("b", np.nan),
+                            flip=np.nan if seg is None else
+                            seg.get("flip", np.nan),
+                            gamma=float(out["gamma"][k]),
+                            nu=float(out["nu"][k]),
+                            tof=float(out["tof"][k]),
+                            net=float(out["net"][k]), z=float(out["z"][k]),
+                            xyz=out["xyz"][k], step=out["step"]))
+                    notes.append("%s seg %s: %d (z ≥ %g)" % (
+                        bank, "-" if seg is None else seg["index"],
+                        len(out["tof"]), out["z_min"]))
+                    self.info.setText("searching … " + "; ".join(notes[-3:]))
+                    QtWidgets.QApplication.processEvents()
+        except Exception as trouble:
+            self.info.setText("peak search failed: %s" % trouble)
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.peaks = found
+        self.selected_peak = None
+        self._fill_table()
+        self.lower.setCurrentWidget(self.table)
+        self.draw()
+        self.info.setText("<small>%d peaks in %.1f s. %s</small>" % (
+            len(found), time.time() - started, "; ".join(notes)))
+
+    def _fill_table(self):
+        self.table.setSortingEnabled(False)
+        self.table.clearContents()
+        self.table.setRowCount(len(self.peaks))
+        for row, p in enumerate(self.peaks):
+            cells = [p["bank"], p["segment"], p["omega"], p["a"], p["gamma"],
+                     p["nu"], p["tof"]/1e3, p["net"], p["z"]]
+            fmt = [None, "%d", "%g", "%g", "%.2f", "%.2f", "%.3f", "%.0f",
+                   "%.1f"]
+            for col, (value, f) in enumerate(zip(cells, fmt)):
+                if f is None:
+                    item = _SortItem(str(value), None)
+                elif value is None or np.isnan(float(value)):
+                    item = _SortItem("-", -np.inf)
+                else:
+                    item = _SortItem(f % value, float(value))
+                if col == 0:
+                    item.setData(QtCore.Qt.UserRole, row)
+                self.table.setItem(row, col, item)
+        self.table.setSortingEnabled(True)
+        self.table.resizeColumnsToContents()
+        self.lower.setTabText(self.lower.indexOf(self.table),
+                              "Peaks (%d)" % len(self.peaks))
+
+    def _peak_selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        item = self.table.item(rows[0].row(), 0)
+        index = item.data(QtCore.Qt.UserRole) if item is not None else None
+        if index is None or index >= len(self.peaks):
+            return
+        p = self.peaks[index]
+        self.selected_peak = index
+        self.segments.clearSelection()
+        if p["segment"] is not None:
+            for k in range(self.segments.count()):
+                if self.segments.item(k).data(QtCore.Qt.UserRole) == \
+                        p["segment"]:
+                    self.segments.item(k).setSelected(True)
+        for k in range(self.banks.count()):
+            self.banks.item(k).setSelected(
+                self.banks.item(k).data(QtCore.Qt.UserRole) == p["path"])
+        half = 3.0*p["step"]*p["tof"]
+        self.tof_lo.setValue((p["tof"] - half)/1e3)
+        self.tof_hi.setValue((p["tof"] + half)/1e3)
+        self._spin_to_span()
+        self.draw()
+
+    def _draw_peaks(self, paths, segs, tof):
+        """Markers of the found peaks in the TOF window of what is drawn."""
+        if not self.peaks or not self.show_peaks.isChecked():
+            return None
+        wanted = {None if s is None else s["index"] for s in segs}
+        near, chosen = [], None
+        for k, p in enumerate(self.peaks):
+            if p["path"] not in paths or p["segment"] not in wanted:
+                continue
+            if not tof[0] <= p["tof"] <= tof[1]:
+                continue
+            if k == self.selected_peak:
+                chosen = p["xyz"]
+            else:
+                near.append(p["xyz"])
+        if near:
+            self.scene.points(np.array(near), color=(0.2, 1.0, 1.0, 1.0),
+                              size=12, see_through=True)
+        if chosen is not None:
+            self.scene.points(np.array([chosen]), color=(1.0, 0.1, 0.1, 1.0),
+                              size=18, see_through=True)
+        return "%d found peaks in this window" % (len(near) +
+                                                  (chosen is not None))
+
+    def export_peaks(self):
+        if not self.peaks:
+            self.info.setText("no peaks to export: Find peaks first")
+            return
+        stem = os.path.splitext(self.path or "peaks")[0]
+        name, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export peaks", stem + "_peaks.csv", "CSV (*.csv)")
+        if not name:
+            return
+        write_peaks(name, self.peaks, self.path)
+        self.info.setText("%d peaks written to %s" % (len(self.peaks), name))
 
     # ---- opacity: slider, Shift/Ctrl + wheel over the 3D view
     def _opacity_changed(self, *_):

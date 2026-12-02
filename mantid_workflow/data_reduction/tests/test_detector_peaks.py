@@ -103,3 +103,20 @@ def test_q_lab():
     q2, _ = dp.q_lab(np.array([90.0]), np.array([0.0]), np.array([tof]), l1,
                      np.array([l2]), convention="Crystallography")
     assert np.allclose(q2, -q)
+
+
+def test_min_net_drops_weak_maxima():
+    image, covered, truth = synthetic()
+    every = dp.find_peaks(image, covered, ladder=(5.0,), wanted=(0, 10**6))
+    strong = dp.find_peaks(image, covered, ladder=(5.0,), wanted=(0, 10**6),
+                           min_net=150.0)
+    assert len(strong["net"]) < len(every["net"])
+    assert (strong["net"] >= 150.0).all()
+
+
+def test_search_adds_angles():
+    image, covered, _ = synthetic(n_peaks=5)
+    edges = dp.tof_edges(1000.0, 1000.0*1.004**200, 0.004)
+    out = dp.search(image, covered, (10.0, -5.0), 0.5, edges, wanted=(1, 50))
+    assert len(out["gamma"]) == len(out["tof"]) == len(out["ig"])
+    assert ((out["tof"] > 1000.0) & (out["tof"] < edges[-1])).all()
