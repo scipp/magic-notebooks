@@ -98,17 +98,40 @@ class _SortItem(QtWidgets.QTableWidgetItem):
 
 
 def write_peaks(name, peaks, source=""):
-    """The found peaks as CSV: one row per peak, TOF raw (no t0)."""
+    """The found peaks as CSV: one row per peak, TOF raw (no t0); with the
+    hkl (m1.., domain, residuals, lambda, d) once they are indexed."""
+    n_mods = max((len(p["index"]["m"]) for p in peaks if "index" in p),
+                  default=-1)
     with open(name, "w", newline="", encoding="utf-8") as f:
         out = csv.writer(f)
-        out.writerow(["file", "bank", "segment", "omega_deg", "a_deg", "b_deg",
-                      "flip", "gamma_deg", "nu_deg", "tof_us", "net", "z"])
+        head = ["file", "bank", "segment", "omega_deg", "a_deg", "b_deg",
+                "flip", "gamma_deg", "nu_deg", "tof_us", "net", "z"]
+        if n_mods >= 0:
+            head += ["h", "k", "l"] + ["m%d" % (j + 1) for j in range(n_mods)]
+            head += ["domain", "dev_hkl", "dangle_deg", "dtof_rel",
+                     "lambda_A", "d_A"]
+        out.writerow(head)
         for p in peaks:
-            out.writerow([source, p["bank"], "" if p["segment"] is None
-                          else p["segment"]] +
-                         ["%.6g" % p[k] for k in ("omega", "a", "b", "flip",
-                                                  "gamma", "nu", "tof", "net",
-                                                  "z")])
+            line = [source, p["bank"], "" if p["segment"] is None
+                    else p["segment"]] + \
+                ["%.6g" % p[k] for k in ("omega", "a", "b", "flip", "gamma",
+                                         "nu", "tof", "net", "z")]
+            if n_mods >= 0:
+                ix = p.get("index")
+                if ix is None or ix["hkl"] is None:
+                    line += [""]*(3 + n_mods)
+                else:
+                    line += list(ix["hkl"]) + list(ix["m"])[:n_mods]
+                if ix is None:
+                    line += [""]*4
+                else:
+                    line += [ix["domain"] or ""] + ["%.5g" % ix[k] if
+                                                    np.isfinite(ix[k]) else ""
+                                                    for k in ("dev", "dangle",
+                                                              "dtof")]
+                line += ["%.6g" % ix[k] if ix is not None else ""
+                         for k in ("lam", "d")]
+            out.writerow(line)
 
 
 def fill_segments(box, segments, allow_all=True):
@@ -237,6 +260,9 @@ class DetectorsTab(QtWidgets.QWidget):
         self.hist = None                 # (edges µs, counts) of last draw
         self.peaks = []                  # one dict per found peak
         self.selected_peak = None        # its index in self.peaks
+        self.index_dialog = None         # index_dialog.IndexDialog
+        self.indexing = None             # UB etc. of the last Apply
+        self.index_columns = (0, 1)      # modulation vectors, domains
         outer = QtWidgets.QHBoxLayout(self)
         outer.setContentsMargins(2, 2, 2, 2)
 
@@ -395,17 +421,18 @@ class DetectorsTab(QtWidgets.QWidget):
         self.lower = QtWidgets.QTabWidget()
         self.lower.addTab(below, "Spectrum")
         self.table = QtWidgets.QTableWidget(0, len(PEAK_COLUMNS))
-        self.table.setHorizontalHeaderLabels(
-            ["bank", "segment", "ω", "A", "γ (°)", "ν (°)", "TOF (ms)",
-             "net", "z"])
         self.table.setEditTriggers(
             QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(
-            QtWidgets.QAbstractItemView.SingleSelection)
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.table.setToolTip("click: show the peak; Ctrl/Shift: several; "
+                              "right click: Index selected peaks…")
         self.table.verticalHeader().setVisible(False)
         self.table.itemSelectionChanged.connect(self._peak_selected)
+        self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         self.lower.addTab(self.table, "Peaks")
         lower = QtWidgets.QWidget()
         ll = QtWidgets.QVBoxLayout(lower)
@@ -427,6 +454,10 @@ class DetectorsTab(QtWidgets.QWidget):
         self.hist = None
         self.peaks = []
         self.selected_peak = None
+        self.indexing = None
+        if self.index_dialog is not None:
+            self.index_dialog.close()
+            self.index_dialog = None
         self._fill_table()
         self.banks.clear()
         bank_paths = geo.banks(handle) if handle is not None else {}
@@ -631,22 +662,59 @@ class DetectorsTab(QtWidgets.QWidget):
             QtWidgets.QApplication.restoreOverrideCursor()
         self.peaks = found
         self.selected_peak = None
+        self.indexing = None
+        if self.index_dialog is not None:
+            self.index_dialog.close()
+            self.index_dialog = None
         self._fill_table()
         self.lower.setCurrentWidget(self.table)
         self.draw()
         self.info.setText("<small>%d peaks in %.1f s. %s</small>" % (
             len(found), time.time() - started, "; ".join(notes)))
 
+    def _columns(self):
+        """(header, key or function of the peak, format) of the table."""
+        cols = [("bank", "bank", None), ("segment", "segment", "%d"),
+                ("ω", "omega", "%g"), ("A", "a", "%g"),
+                ("γ (°)", "gamma", "%.2f"), ("ν (°)", "nu", "%.2f"),
+                ("TOF (ms)", lambda p: p["tof"]/1e3, "%.3f"),
+                ("net", "net", "%.0f"), ("z", "z", "%.1f")]
+        if any("index" in p for p in self.peaks):
+            n_mods, n_domains = self.index_columns
+
+            def part(key, k=None):
+                def get(p):
+                    ix = p.get("index")
+                    if ix is None or ix.get("hkl") is None:
+                        return None
+                    value = ix[key]
+                    return value[k] if k is not None else value
+                return get
+            cols += [(name, part("hkl", k), "%d")
+                     for k, name in enumerate("hkl")]
+            cols += [("m%d" % (j + 1), part("m", j), "%d")
+                     for j in range(n_mods)]
+            if n_domains > 1:
+                cols.append(("domain", part("domain"), "%d"))
+            cols += [("Δhkl", part("dev"), "%.3f"),
+                     ("Δangle (°)", part("dangle"), "%.3f"),
+                     ("ΔTOF/TOF", part("dtof"), "%.4f"),
+                     ("λ (Å)", lambda p: p["index"]["lam"] if "index" in p
+                      else None, "%.4f"),
+                     ("d (Å)", lambda p: p["index"]["d"] if "index" in p
+                      else None, "%.4f")]
+        return cols
+
     def _fill_table(self):
         self.table.setSortingEnabled(False)
         self.table.clearContents()
+        cols = self._columns()
+        self.table.setColumnCount(len(cols))
+        self.table.setHorizontalHeaderLabels([c[0] for c in cols])
         self.table.setRowCount(len(self.peaks))
         for row, p in enumerate(self.peaks):
-            cells = [p["bank"], p["segment"], p["omega"], p["a"], p["gamma"],
-                     p["nu"], p["tof"]/1e3, p["net"], p["z"]]
-            fmt = [None, "%d", "%g", "%g", "%.2f", "%.2f", "%.3f", "%.0f",
-                   "%.1f"]
-            for col, (value, f) in enumerate(zip(cells, fmt)):
+            for col, (_, key, f) in enumerate(cols):
+                value = key(p) if callable(key) else p[key]
                 if f is None:
                     item = _SortItem(str(value), None)
                 elif value is None or np.isnan(float(value)):
@@ -661,11 +729,71 @@ class DetectorsTab(QtWidgets.QWidget):
         self.lower.setTabText(self.lower.indexOf(self.table),
                               "Peaks (%d)" % len(self.peaks))
 
-    def _peak_selected(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
+    def selected_rows(self):
+        """Indices into self.peaks of the rows selected in the table."""
+        out = []
+        for index in self.table.selectionModel().selectedRows():
+            item = self.table.item(index.row(), 0)
+            if item is not None and item.data(QtCore.Qt.UserRole) is not None:
+                out.append(int(item.data(QtCore.Qt.UserRole)))
+        return sorted(out)
+
+    def _table_menu(self, pos):
+        if not self.peaks:
             return
-        item = self.table.item(rows[0].row(), 0)
+        menu = QtWidgets.QMenu(self.table)
+        rows = self.selected_rows()
+        act_sel = menu.addAction("Index selected peaks (%d)…" % len(rows))
+        act_sel.setEnabled(len(rows) >= 3)
+        act_all = menu.addAction("Index all peaks (%d)…" % len(self.peaks))
+        menu.addSeparator()
+        act_clear = menu.addAction("Clear hkl")
+        act_clear.setEnabled(any("index" in p for p in self.peaks))
+        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
+        if chosen is act_sel:
+            self.open_index(rows)
+        elif chosen is act_all:
+            self.open_index(list(range(len(self.peaks))))
+        elif chosen is act_clear:
+            for p in self.peaks:
+                p.pop("index", None)
+            self.indexing = None
+            self._fill_table()
+
+    def open_index(self, rows):
+        """The Index peaks window on these peaks (one window, reused)."""
+        import index_dialog
+        if self.index_dialog is None:
+            self.index_dialog = index_dialog.IndexDialog(self, rows)
+        else:
+            self.index_dialog.set_rows(rows)
+            self.index_dialog.say("%d peaks from the table" % len(rows))
+        self.index_dialog.show()
+        self.index_dialog.raise_()
+        self.index_dialog.activateWindow()
+        return self.index_dialog
+
+    def set_indexing(self, result, solution, n_mods=0, n_domains=1):
+        """hkl etc. of peaks (row -> dict) from the Index peaks window."""
+        for row, values in result.items():
+            self.peaks[row]["index"] = values
+        self.indexing = solution
+        self.index_columns = (n_mods, n_domains)
+        self._fill_table()
+        self.lower.setCurrentWidget(self.table)
+        n = sum(1 for p in self.peaks if p.get("index", {}).get("hkl")
+                is not None)
+        self.info.setText("%d of %d peaks indexed" % (n, len(self.peaks)))
+
+    def _peak_selected(self):
+        row = self.table.currentRow()
+        if row < 0 or not self.table.item(row, 0) or \
+                not self.table.item(row, 0).isSelected():
+            rows = self.table.selectionModel().selectedRows()
+            if not rows:
+                return
+            row = rows[0].row()
+        item = self.table.item(row, 0)
         index = item.data(QtCore.Qt.UserRole) if item is not None else None
         if index is None or index >= len(self.peaks):
             return
