@@ -29,7 +29,11 @@ h5py. The NeXus window of the GUI uses them too:
 - `chopper_t0.py`: t0(λ) from the pulse-shaping choppers;
 - `laue_index.py`: GetUB (FFT or a given cell), possible cells, and RefUB
   in detector space with twins and modulation vectors. See
-  `mantid_gui/README.md`, Indexing. The workflow does not call it yet.
+  `mantid_gui/README.md`, Indexing. The workflow does not call it yet;
+- `peak_integration.py`: integration in (γ, ν, TOF) event by event, with
+  the shape measured and sized by saturation, a clipped background,
+  vanadium normalisation per voxel × depth-layer spectrum, and the Lorentz
+  factor. See `mantid_gui/README.md`, Integration.
 
 Tests without Mantid: `python -m pytest tests`.
 

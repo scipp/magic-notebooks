@@ -144,6 +144,80 @@ window is built when it is first opened).
     into sub-peaks up to ±5 % apart in λ; with a |Q| tolerance of 6 % all
     are indexed.
 
+  **Integration** (Dec 2026). Right click on the table:
+  - **Integrate selected peaks…** integrates the selected rows;
+  - **Predict and integrate all reflections…** needs an Apply in the Index
+    window. It first adds every reflection the UB puts on the banks (rows
+    marked *predicted*), then integrates them together with the indexed
+    found peaks.
+  - **Export hkl (SHELX HKLF 2)…** writes the normalised intensities
+    (batch = segment + 1, with λ) and the same in free columns (`.int`).
+
+  The window is `integrate_dialog.py`. The work is done in
+  `nexus_integration.py` (events and files, h5py) and `peak_integration.py`
+  (the arithmetic, numpy and scipy, next to the reduction). No Mantid.
+  - **Region of a peak.** In (angle from the centre, ln TOF): an ellipsoid
+    n_a σ_a × n_t σ_t.
+  - **Background**, three choices:
+    - *collar* (default): in angle, in the same time window. This is the
+      detector-space twin of the workflow's collar across Q; a harmonic sits
+      at t/2, far away.
+    - *sidebands*: the same voxels, before and after in time.
+    - *both*.
+
+    Background cells above 3σ (neighbouring reflections of a dense lattice)
+    are clipped. Voxels that never count are left out of every volume.
+  - **Shape.** Measured on the 150 strongest found peaks (second moments):
+    σ_a in angle and σ_t(λ) = c0 λ^p in time. dt/t is not constant: the
+    choppers let through about the same time at every λ (Fe4O5 PSC 154 Hz:
+    0.3 % at 1.6 Å, 0.8 % at 0.8 Å). n_a and n_t are the smallest sizes at
+    which the strong peaks keep 99 % of their plateau (the workflow's
+    saturation). All of it can be typed in instead.
+  - **Vanadium.** Per voxel it gives the spectrum × the efficiency × the
+    solid angle. The bank turns about the sample, so these belong to the
+    voxel, not to 2θ, and the vanadium holds at every bank angle. The
+    segment with the same A is used when there is one. A vanadium voxel
+    holds only a few events, so the vanadium is factorised into
+    T_v (counts of the voxel) × s_layer(λ) (the spectrum of its depth layer,
+    quantiles of L2). A peak is divided by the vanadium counts per Å that
+    its own voxels would have at its λ, then by the Lorentz factor
+    λ⁴/sin²θ.
+  - **Empty container.** Subtracted per monitor from the peaks (same
+    regions, same ω and A) and from the vanadium. If the "empty" holds more
+    than 70 % of the vanadium's counts, it is not an empty container and is
+    subtracted from nothing (a warning).
+  - **Scale of a segment.** The monitor counts in it, or the number of
+    pulses.
+  - **Table columns:** I, σ(I), I/σ, I norm and σ(I norm) (one common
+    scale), coverage of the bank (below 0.6: left out of the export), and
+    overlap (another ellipsoid meets this one).
+
+  Checked on the simulated Fe4O5 merged file (12 segments, vanadium,
+  PSC 154 Hz), all in about 35 s: 2141 reflections were predicted besides
+  the found ones, and 2973 integrated.
+
+  | against NCrystal \|F\|² (with Debye–Waller) | R(F²) | corr |
+  |---|---|---|
+  | 500 strongest, vanadium + Lorentz | 0.14 | 0.98 |
+  | 500 strongest, Lorentz only | 0.27 | 0.92 |
+  | all 2507 with I/σ > 3 | 0.31 | 0.97 |
+
+  R_int over mmm equivalents (500 strongest) is 0.10. The workflow on the
+  same file gives 0.25 / 0.96 on its 57 reflections with I/σ > 3.
+  Compared with the cif2hkl file (no Debye–Waller), the agreement drops to
+  R 0.49 with a trend in d: that file is not what the simulation used.
+
+  Known problems of these simulated files:
+  - `merged_empty_PSC154.nxs` is a vanadium (the older McStas model put
+    vanadium in place of the empty container), so the window refuses it.
+  - The converter draws the monitor events from a fixed number
+    (`--events-monitor`), not in proportion to the McStas weight. The cave
+    monitor therefore has the right shape but not the right total; it reads
+    1.44·10⁹ in every segment of every file. Here it is the same as the
+    number of pulses.
+  - Each McStas ray is copied about 15 times, so the errors are
+    underestimated by about √15.
+
   Simulated files: when the converter drew more events than McStas had
   rays (`--events-per-weight` too high; it warns "more than 3 draws per
   McStas event"), each ray is copied many times. A few rays then look like a

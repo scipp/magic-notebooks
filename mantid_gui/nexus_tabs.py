@@ -110,6 +110,10 @@ def write_peaks(name, peaks, source=""):
             head += ["h", "k", "l"] + ["m%d" % (j + 1) for j in range(n_mods)]
             head += ["domain", "dev_hkl", "dangle_deg", "dtof_rel",
                      "lambda_A", "d_A"]
+        integ = any("integ" in p for p in peaks)
+        if integ:
+            head += ["source", "I", "sigma_I", "I_norm", "sigma_I_norm",
+                     "coverage", "overlap"]
         out.writerow(head)
         for p in peaks:
             line = [source, p["bank"], "" if p["segment"] is None
@@ -131,7 +135,29 @@ def write_peaks(name, peaks, source=""):
                                                               "dtof")]
                 line += ["%.6g" % ix[k] if ix is not None else ""
                          for k in ("lam", "d")]
+            if integ:
+                it = p.get("integ")
+                line += ["predicted" if p.get("predicted") else "found"]
+                line += ["%.6g" % it[k] if it else "" for k in
+                         ("I", "sigma", "i_norm", "s_norm", "coverage")]
+                line += [("1" if it["overlap"] else "0") if it else ""]
             out.writerow(line)
+
+
+def write_hkl(name, rows):
+    """SHELX HKLF 2 (h k l I sigma batch lambda; batch = segment + 1) of the
+    normalised intensities, and the same in free columns (.int); returns
+    the factor the HKLF 2 intensities were multiplied by to fit F8.2."""
+    import hkl_export
+    hkl = [p["index"]["hkl"] for p in rows]
+    i = np.array([p["integ"]["i_norm"] for p in rows])
+    s = np.array([p["integ"]["s_norm"] for p in rows])
+    lam = np.array([p["integ"]["lam"] for p in rows])
+    batch = [(p["segment"] or 0) + 1 for p in rows]
+    scale = hkl_export.write_shelx_hklf2(name, hkl, i, s, lam, batch)
+    hkl_export.write_columns(os.path.splitext(name)[0] + ".int", hkl, i, s,
+                             lam, ["s%02d" % (b - 1) for b in batch])
+    return scale
 
 
 def fill_segments(box, segments, allow_all=True):
@@ -261,6 +287,7 @@ class DetectorsTab(QtWidgets.QWidget):
         self.peaks = []                  # one dict per found peak
         self.selected_peak = None        # its index in self.peaks
         self.index_dialog = None         # index_dialog.IndexDialog
+        self.integrate_dialog = None     # integrate_dialog.IntegrateDialog
         self.indexing = None             # UB etc. of the last Apply
         self.index_columns = (0, 1)      # modulation vectors, domains
         outer = QtWidgets.QHBoxLayout(self)
@@ -430,6 +457,9 @@ class DetectorsTab(QtWidgets.QWidget):
         self.table.setToolTip("click: show the peak; Ctrl/Shift: several; "
                               "right click: Index selected peaks…")
         self.table.verticalHeader().setVisible(False)
+        # the widths from the first 100 rows: thousands of predicted
+        # reflections would otherwise be measured cell by cell
+        self.table.horizontalHeader().setResizeContentsPrecision(100)
         self.table.itemSelectionChanged.connect(self._peak_selected)
         self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
@@ -455,9 +485,10 @@ class DetectorsTab(QtWidgets.QWidget):
         self.peaks = []
         self.selected_peak = None
         self.indexing = None
-        if self.index_dialog is not None:
-            self.index_dialog.close()
-            self.index_dialog = None
+        for name in ("index_dialog", "integrate_dialog"):
+            if getattr(self, name) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
         self._fill_table()
         self.banks.clear()
         bank_paths = geo.banks(handle) if handle is not None else {}
@@ -663,9 +694,10 @@ class DetectorsTab(QtWidgets.QWidget):
         self.peaks = found
         self.selected_peak = None
         self.indexing = None
-        if self.index_dialog is not None:
-            self.index_dialog.close()
-            self.index_dialog = None
+        for name in ("index_dialog", "integrate_dialog"):
+            if getattr(self, name) is not None:
+                getattr(self, name).close()
+                setattr(self, name, None)
         self._fill_table()
         self.lower.setCurrentWidget(self.table)
         self.draw()
@@ -703,6 +735,23 @@ class DetectorsTab(QtWidgets.QWidget):
                       else None, "%.4f"),
                      ("d (Å)", lambda p: p["index"]["d"] if "index" in p
                       else None, "%.4f")]
+        if any("integ" in p for p in self.peaks):
+            def integ(key):
+                return lambda p: p["integ"][key] if "integ" in p else None
+            cols += [("I", integ("I"), "%.1f"),
+                     ("σ(I)", integ("sigma"), "%.1f"),
+                     ("I/σ", lambda p: p["integ"]["I"]/p["integ"]["sigma"]
+                      if "integ" in p and p["integ"]["sigma"] > 0 else None,
+                      "%.1f"),
+                     ("I norm", integ("i_norm"), "%.2f"),
+                     ("σ(I norm)", integ("s_norm"), "%.2f"),
+                     ("coverage", integ("coverage"), "%.2f"),
+                     ("overlap", lambda p: ("yes" if p["integ"]["overlap"]
+                                            else "") if "integ" in p else "",
+                      None)]
+        if any(p.get("predicted") for p in self.peaks):
+            cols.insert(1, ("found", lambda p: "predicted"
+                            if p.get("predicted") else "found", None))
         return cols
 
     def _fill_table(self):
@@ -715,6 +764,8 @@ class DetectorsTab(QtWidgets.QWidget):
         for row, p in enumerate(self.peaks):
             for col, (_, key, f) in enumerate(cols):
                 value = key(p) if callable(key) else p[key]
+                if f is None and value is None:
+                    value = ""
                 if f is None:
                     item = _SortItem(str(value), None)
                 elif value is None or np.isnan(float(value)):
@@ -747,6 +798,15 @@ class DetectorsTab(QtWidgets.QWidget):
         act_sel.setEnabled(len(rows) >= 3)
         act_all = menu.addAction("Index all peaks (%d)…" % len(self.peaks))
         menu.addSeparator()
+        act_int = menu.addAction("Integrate selected peaks (%d)…" % len(rows))
+        act_int.setEnabled(len(rows) >= 1)
+        act_pred = menu.addAction("Predict and integrate all reflections…")
+        act_pred.setEnabled(self.indexing is not None)
+        act_pred.setToolTip("needs the UB: Apply in the Index window first")
+        act_hkl = menu.addAction("Export hkl (SHELX HKLF 2)…")
+        act_hkl.setEnabled(any("integ" in p and p.get("index", {}).get("hkl")
+                               is not None for p in self.peaks))
+        menu.addSeparator()
         act_clear = menu.addAction("Clear hkl")
         act_clear.setEnabled(any("index" in p for p in self.peaks))
         chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
@@ -754,6 +814,12 @@ class DetectorsTab(QtWidgets.QWidget):
             self.open_index(rows)
         elif chosen is act_all:
             self.open_index(list(range(len(self.peaks))))
+        elif chosen is act_int:
+            self.open_integrate(rows)
+        elif chosen is act_pred:
+            self.open_integrate(rows, predict=True)
+        elif chosen is act_hkl:
+            self.export_hkl()
         elif chosen is act_clear:
             for p in self.peaks:
                 p.pop("index", None)
@@ -772,6 +838,71 @@ class DetectorsTab(QtWidgets.QWidget):
         self.index_dialog.raise_()
         self.index_dialog.activateWindow()
         return self.index_dialog
+
+    def open_integrate(self, rows, predict=False):
+        """The Integrate peaks window on these peaks (one window)."""
+        import integrate_dialog
+        if self.integrate_dialog is None:
+            self.integrate_dialog = integrate_dialog.IntegrateDialog(
+                self, rows, predict)
+        else:
+            self.integrate_dialog.set_rows(rows)
+            self.integrate_dialog.predict.setEnabled(
+                self.indexing is not None)
+            self.integrate_dialog.predict.setChecked(predict)
+        self.integrate_dialog.show()
+        self.integrate_dialog.raise_()
+        self.integrate_dialog.activateWindow()
+        return self.integrate_dialog
+
+    def add_peaks(self, rows):
+        """Predicted reflections into the table (after the found peaks)."""
+        self.peaks.extend(rows)
+        self._fill_table()
+
+    def set_integration(self, results):
+        """I, sigma, I norm ... of peaks (row -> dict) from the Integrate
+        window."""
+        for row, values in results.items():
+            self.peaks[row]["integ"] = values
+        self._fill_table()
+        self.lower.setCurrentWidget(self.table)
+        n = sum(1 for p in self.peaks if "integ" in p)
+        self.info.setText("%d of %d reflections integrated"
+                          % (n, len(self.peaks)))
+
+    def hkl_rows(self, min_ratio=0.0):
+        """Integrated, indexed, not cut by the bank edge, finite I norm,
+        no satellites (HKLF 2 has no m)."""
+        out = []
+        for p in self.peaks:
+            ix, it = p.get("index"), p.get("integ")
+            if not ix or ix.get("hkl") is None or not it:
+                continue
+            if it.get("cut") or not np.isfinite(it["i_norm"]) or \
+                    any(ix.get("m", ())):
+                continue
+            if it["sigma"] > 0 and it["I"]/it["sigma"] < min_ratio:
+                continue
+            out.append(p)
+        return out
+
+    def export_hkl(self):
+        rows = self.hkl_rows()
+        if not rows:
+            self.info.setText("nothing to export: integrate indexed peaks "
+                              "first")
+            return
+        stem = os.path.splitext(self.path or "peaks")[0]
+        name, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export hkl", stem + ".hkl", "SHELX HKLF 2 (*.hkl)")
+        if not name:
+            return
+        scale = write_hkl(name, rows)
+        self.info.setText("%d reflections written to %s (HKLF 2, batch = "
+                          "segment + 1, intensities × %.4g) and %s"
+                          % (len(rows), name, scale,
+                             os.path.splitext(name)[0] + ".int"))
 
     def set_indexing(self, result, solution, n_mods=0, n_domains=1):
         """hkl etc. of peaks (row -> dict) from the Index peaks window."""
