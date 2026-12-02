@@ -47,14 +47,17 @@ from mantid.simpleapi import (
     LoadEventNexus, LoadInstrument, CropWorkspace, ChangeBinOffset,
     ConvertUnits, Rebin, SumSpectra, SetGoniometer, MaskDetectors,
     PreprocessDetectorsToMD, RotateInstrumentComponent, MoveInstrumentComponent,
-    DeleteWorkspace, mtd)
+    DeleteWorkspace, ExtractSpectra, mtd)
 # Everything else - ConvertToMD, FindPeaksMD, CentroidPeaksMD, BinMD,
 # IntegratePeaksMD, PredictPeaks, FilterPeaks, CombinePeaksWorkspaces, SetUB,
 # CloneWorkspace, Integration, SaveReflections - goes through call() below,
 # which checks property names against the installed Mantid instead of trusting
 # them.
 from mantid.api import AlgorithmManager
-from mantid.kernel import ConfigService
+from mantid.kernel import ConfigService, V3D
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import detector_peaks  # noqa: E402  (next to this file; numpy and scipy only)
 
 # ------------------------------------------------------------- what to run --
 RUNS = []                   # NeXus files, from the command line
@@ -173,6 +176,15 @@ ONE_CRYSTAL = False         # --one-crystal (26 Nov 2026): every run is the same
 UB_PER_RUN = True           # --ub-per-run / --common-ub: as sx_magic, refine UB of each run on
                             # its centroided predictions, predict again and
                             # centroid again before integrating
+PEAK_SPACE = "q"            # --peak-space q|detector: where step 4 looks for
+                            # peaks.  q: FindPeaksMD in Q_sample (as sx_magic);
+                            # detector: in (gamma, nu, TOF) per run, numpy and
+                            # scipy (detector_peaks.py) - the wavelength
+                            # uncertainty stays on the TOF axis, the angles do
+                            # not depend on t0 or L1.  The peak list is the
+                            # same LeanElasticPeak table either way
+DET_PIXEL = detector_peaks.PIXEL_DEG    # --det-pixel DEG, gamma and nu bins
+DET_TOF_STEP = detector_peaks.TOF_STEP  # --det-tof-step X, dt/t of the TOF bins
 PEAK_DISTANCE = 0.25        # --peak-distance, A-1: FindPeaksMD merges peaks
                             # closer than this.  Mantid's default is 0.1, and a
                             # MAGiC peak is a streak about 0.3 A-1 long along
@@ -1502,6 +1514,14 @@ def step_peaks():
         say("   %s" % tag)
         _prepare_one(tag, state, lam, SHARED["cut"], quiet=True)
         _build_md(tag, state, lam)
+        if PEAK_SPACE == "detector":
+            if not _detector_peaks(tag, state):
+                _release(tag, state)
+                continue
+            _peak_widths(tag, state)
+            _release(tag, state)
+            confirm("keep %d peaks from %s" % (len(state["q"]), tag))
+            continue
         found = {}
         tick("scanning the density threshold")
         for factor in DENSITY_LADDER:
@@ -1552,20 +1572,152 @@ def step_peaks():
         say("   %-14s factor %5d -> %4d peaks, |Q| %.3f .. %.3f, d %.3f .. %.3f A"
             % ("", choice, len(q), norm.min(), norm.max(), 2*np.pi/norm.max(),
                2*np.pi/norm.min()))
-        tick("measuring the shape of the %d strongest peak clouds"
-             % min(RESOLUTION_PEAKS, len(q)))
-        rows = _widths(state["md"], peaks, RESOLUTION_PEAKS)
-        if len(rows):
-            state["widths"] = rows
-            say("   %-14s %d widths measured; sigma along Q %.4f .. %.4f,"
-                % ("", len(rows), rows[:, 1].min(), rows[:, 1].max()))
-            say("   %-14s across %.4f .. %.4f"
-                % ("", min(rows[:, 2].min(), rows[:, 3].min()),
-                   max(rows[:, 2].max(), rows[:, 3].max())))
-        else:
-            say("   %-14s no reflection was strong enough to measure" % "")
+        _peak_widths(tag, state)
         _release(tag, state)
         confirm("keep %d peaks from %s" % (len(q), tag))
+
+
+def _peak_widths(tag, state):
+    """The shape of the strongest peaks, in the MD of this run (step 5)."""
+    q = state["q"]
+    tick("measuring the shape of the %d strongest peak clouds"
+         % min(RESOLUTION_PEAKS, len(q)))
+    rows = _widths(state["md"], state["peaks"], RESOLUTION_PEAKS)
+    if len(rows):
+        state["widths"] = rows
+        say("   %-14s %d widths measured; sigma along Q %.4f .. %.4f,"
+            % ("", len(rows), rows[:, 1].min(), rows[:, 1].max()))
+        say("   %-14s across %.4f .. %.4f"
+            % ("", min(rows[:, 2].min(), rows[:, 3].min()),
+               max(rows[:, 2].max(), rows[:, 3].max())))
+    else:
+        say("   %-14s no reflection was strong enough to measure" % "")
+
+
+# ------------------------------------------------- peaks in detector space --
+def _detector_picture(tag, state, chunk=40000):
+    """Counts of the prepared run in (gamma, nu, TOF) picture bins.
+
+    The run is histogrammed in blocks of spectra (ExtractSpectra + Rebin), so
+    voxel x TOF never exists for the whole bank at once; each block is summed
+    into the picture at once (a sparse product).  Depth is summed: a ray keeps
+    its (gamma, nu) through all levels, so parallax does not split a peak.
+    The TOF is that of step 3: unwrapped, t0 taken off.
+    """
+    data = mtd[state["data"]]
+    total = data.getNumberHistograms()
+    helper = ws(tag, "det")
+    if helper not in mtd:
+        PreprocessDetectorsToMD(InputWorkspace=state["data"],
+                                OutputWorkspace=helper)
+    table = mtd[helper]
+    l2 = np.array(table.column("L2"))
+    tth = np.array(table.column("TwoTheta"))
+    phi = np.array(table.column("Azimuthal"))
+    x, y, z = l2*np.sin(tth)*np.cos(phi), l2*np.sin(tth)*np.sin(phi), \
+        l2*np.cos(tth)
+    rows = bank_rows(state)
+    cut = SHARED.get("cut")
+    if cut:
+        rows = rows[state["two_theta"][rows] >= cut]   # masked in step 3
+    gamma, nu = detector_peaks.angles(x[rows], y[rows], z[rows])
+    flat_rows, shape, corner = detector_peaks.pixel_map(gamma, nu, DET_PIXEL)
+    flat = np.full(total, -1, dtype=np.int64)
+    flat[rows] = flat_rows
+    n_pixels = shape[0]*shape[1]
+    lo = max(float(data.getTofMin()), 1.0)
+    hi = float(data.getTofMax())
+    params = "%.10g,%.10g,%.10g" % (lo, -DET_TOF_STEP, hi)
+    image = None
+    tmp = "__%s_det_block" % PREFIX
+    first, last = int(rows.min()), int(rows.max())
+    for start in range(first, last + 1, chunk):
+        stop = min(start + chunk - 1, last)
+        if not (flat[start:stop + 1] >= 0).any():
+            continue
+        ExtractSpectra(InputWorkspace=state["data"], OutputWorkspace=tmp,
+                       StartWorkspaceIndex=start, EndWorkspaceIndex=stop)
+        Rebin(InputWorkspace=tmp, OutputWorkspace=tmp, Params=params,
+              PreserveEvents=False)
+        block = mtd[tmp].extractY()
+        if image is None:
+            edges = np.array(mtd[tmp].readX(0), dtype=float)
+            image = np.zeros((n_pixels, block.shape[1]))
+        image += detector_peaks.project(flat[start:stop + 1], block, n_pixels)
+    if tmp in mtd:
+        DeleteWorkspace(tmp)
+    hits = np.bincount(flat_rows[flat_rows >= 0], minlength=n_pixels)
+    sum_l2 = np.bincount(flat_rows[flat_rows >= 0],
+                         weights=l2[rows][flat_rows >= 0], minlength=n_pixels)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean_l2 = np.where(hits > 0, sum_l2/np.maximum(hits, 1), np.nan)
+    return dict(image=image.reshape(shape + (-1,)),
+                covered=(hits > 0).reshape(shape), edges=edges, corner=corner,
+                l2=mean_l2.reshape(shape), shape=shape)
+
+
+def _detector_peaks(tag, state):
+    """Step 4 in (gamma, nu, TOF): find, centroid, convert to Q_sample.
+
+    The peak list becomes the same LeanElasticPeak table FindPeaksMD makes, so
+    everything after step 4 is unchanged; the MD of the run is still built,
+    because step 5 measures the peak shapes in it.
+    """
+    started = time.time()
+    tick("histogramming %s in gamma, nu (%.2f deg) and TOF (dt/t %.4f)"
+         % (tag, DET_PIXEL, DET_TOF_STEP))
+    pic = _detector_picture(tag, state)
+    tick("%d x %d pixels x %d TOF bins, %.0f events, %.1f s"
+         % (pic["shape"][0], pic["shape"][1], pic["image"].shape[2],
+            pic["image"].sum(), time.time() - started))
+    out = detector_peaks.find_peaks(pic["image"], pic["covered"],
+                                    wanted=(MIN_PEAKS, MAX_PEAKS))
+    say("   %-14s ladder (z: peaks): %s" % ("", "  ".join(
+        "%g:%d" % (t, out["found"][t]) for t in sorted(out["found"]))))
+    gamma, nu, tof = detector_peaks.to_angles(out["centre"], pic["corner"],
+                                              DET_PIXEL, pic["edges"])
+    ig = np.clip(np.rint(out["centre"][:, 0]).astype(int), 0,
+                 pic["shape"][0] - 1)
+    inu = np.clip(np.rint(out["centre"][:, 1]).astype(int), 0,
+                  pic["shape"][1] - 1)
+    l2 = pic["l2"][ig, inu]
+    l2 = np.where(np.isfinite(l2), l2, np.nanmean(pic["l2"]))
+    convention = "Inelastic"
+    try:
+        convention = str(ConfigService.Instance()["Q.convention"])
+    except Exception:
+        pass
+    q_lab, lam = detector_peaks.q_lab(gamma, nu, tof, state["l1"], l2,
+                                      _CONVERT, convention)
+    rotation = np.array(mtd[state["data"]].run().getGoniometer().getR())
+    q = q_lab @ rotation            # R^T Q_lab, row by row
+    peaks = ws(tag, "peaks")
+    call("CreatePeaksWorkspace", NumberOfPeaks=0, OutputWorkspace=peaks,
+         OutputType="LeanElasticPeak")
+    table = mtd[peaks]
+    for vector, net, wavelength in zip(q, out["net"], lam):
+        peak = table.createPeakQSample(V3D(*[float(v) for v in vector]))
+        peak.setBinCount(float(net))
+        peak.setIntensity(float(net))
+        try:
+            peak.setWavelength(float(wavelength))
+        except Exception:
+            pass
+        table.addPeak(peak)
+    counts = np.asarray(out["net"], dtype=float)
+    t0 = float(run_t0(state) or 0.0)
+    state.update(peaks=peaks, q=q, counts=counts, density=out["z_min"],
+                 det_peaks=dict(gamma=gamma, nu=nu, tof=tof + t0, lam=lam,
+                                z=out["z"], net=counts))
+    if len(q) == 0:
+        say("   %-14s NO PEAKS above z = %g in detector space" % ("",
+                                                                out["z_min"]))
+        return False
+    norm = np.linalg.norm(q, axis=1)
+    say("   %-14s z >= %g -> %4d peaks, |Q| %.3f .. %.3f, lambda %.2f .. "
+        "%.2f A, %.1f s" % ("", out["z_min"], len(q), norm.min(), norm.max(),
+                           lam.min(), lam.max(), time.time() - started))
+    return True
 
 
 # --------------------------------------------------- shape, from sx_magic.py --
@@ -4198,6 +4350,13 @@ Several NeXus files at once; one normalisation file for all of them.
                        predict again before integrating, as sx_magic does
                        (default; a cell edge drifting > 3 %% keeps the
                        orientation only).  --common-ub switches it off
+  --peak-space q|detector  where step 4 looks for peaks (default q):
+                       q = FindPeaksMD in Q_sample; detector = in (gamma, nu,
+                       TOF) of each run (detector_peaks.py), then converted
+                       to Q for the indexing.  Easy to check on the detector
+                       view; the angles do not depend on t0 or L1
+  --det-pixel DEG      --peak-space detector: gamma and nu bin (default 0.5)
+  --det-tof-step X     --peak-space detector: TOF bin dt/t (default 0.004)
   --peak-distance X    FindPeaksMD merges peaks closer than this, A-1
                                                            (default 0.25)
   --min-coverage X     reject a reflection cut below this   (default 0.6)
@@ -4240,7 +4399,7 @@ def parse(argv):
     """Files, steps and options, in any order."""
     global RUNS, NORMALISATION, SYSTEM, IDF, BANK_GAMMA, T0, AUTO, KEEP_MD
     global T0_SLOPE, T0_MODE, MODERATOR_LAG
-    global T0_SOURCE, BANK, PEAK_DISTANCE
+    global T0_SOURCE, BANK, PEAK_DISTANCE, PEAK_SPACE, DET_PIXEL, DET_TOF_STEP
     global OUTPUT, TWO_THETA_MIN, LAMBDA_BAND, PEAK_SIGMAS, MIN_COVERAGE
     global PEAK_SIGMAS_R, PEAK_SIGMAS_T
     global PEAK_SIGMAS_AUTO, NORM_MODEL
@@ -4396,6 +4555,15 @@ def parse(argv):
                 CENTROID_RADIUS = float(value)
             elif key == "peak-distance":
                 PEAK_DISTANCE = float(value)
+            elif key == "peak-space":
+                if value.strip().lower() not in ("q", "detector"):
+                    say("--peak-space wants q or detector")
+                    return None, None
+                PEAK_SPACE = value.strip().lower()
+            elif key == "det-pixel":
+                DET_PIXEL = float(value)
+            elif key == "det-tof-step":
+                DET_TOF_STEP = float(value)
             elif key == "min-coverage":
                 MIN_COVERAGE = float(value)
             elif key == "index-peaks":

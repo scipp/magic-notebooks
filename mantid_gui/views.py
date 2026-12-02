@@ -137,10 +137,17 @@ class DetectorTab(PlotTab):
         self.predicted.setToolTip("circles: reflections of the run's UB whose "
                                   "TOF falls in the window (steps 6-7)")
         self.predicted.toggled.connect(self.draw)
+        self.found = QtWidgets.QCheckBox("found peaks")
+        self.found.setChecked(True)
+        self.found.setToolTip("crosses: the peaks step 4 found in (γ, ν, "
+                              "TOF) whose TOF falls in the window "
+                              "(--peak-space detector)")
+        self.found.toggled.connect(self.draw)
         for w in (QtWidgets.QLabel("bank"), self.bank, self.log,
                   QtWidgets.QLabel("pixel"), self.pixel,
                   QtWidgets.QLabel("TOF width"), self.width, self.all_depth,
-                  QtWidgets.QLabel("ROI"), self.roi, self.predicted):
+                  QtWidgets.QLabel("ROI"), self.roi, self.predicted,
+                  self.found):
             self.controls.addWidget(w)
         self.controls.addStretch(1)
         self.tof = _Labelled("TOF")
@@ -425,6 +432,13 @@ class DetectorTab(PlotTab):
                 lines.append("%d predicted reflections in this TOF window "
                              "(red; TOF from the mean L2 of the pixel)"
                              % int(now.sum()))
+        found = (self.context or {}).get("found")
+        if self.found.isChecked() and found is not None:
+            now = (found["tof"] >= t_lo) & (found["tof"] <= t_hi)
+            ax.scatter(found["gamma"][now], found["nu"][now], s=40,
+                       marker="+", c="w", lw=0.9)
+            lines.append("%d of %d found peaks in this TOF window (white +)"
+                         % (int(now.sum()), len(found["tof"])))
         if self._roi:
             g, n, half = self._roi
             ax.add_patch(Rectangle((g - half, n - half), 2*half, 2*half,

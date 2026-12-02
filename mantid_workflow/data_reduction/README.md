@@ -47,6 +47,7 @@ diamond calibration instead.
 | `--unwrap auto` | moves the previous pulse's neutrons back to t + 71.43 ms |
 | `--lambda 0.65,2.25` | wavelength band; below 0.65 Å the thermal spectrum is a thin tail |
 | `--two-theta-min 20` | masks the direct-beam edge of the bank for the peak search |
+| `--peak-space detector` | step 4 finds the peaks in (γ, ν, TOF) of each run instead of FindPeaksMD in Q (`q`, the default); `detector_peaks.py`, numpy and scipy. The events are histogrammed in γ and ν (`--det-pixel`, 0.5°, depth summed) and in log TOF (`--det-tof-step`, dt/t = 0.004). A local background per TOF slice is taken over the covered pixels only. The local maxima of (sum − background)/√background are found over a ladder of thresholds (z 5…50, the loosest with 150–800 peaks), centroided, and converted to Q_sample with the run's L1, mean L2 of the pixel and goniometer. The peak table is the same LeanElasticPeak table, so steps 5–10 are unchanged; the MD is still built for the peak shapes of step 5. Why: in Q a reflection is a streak along Q (the λ uncertainty), in (γ, ν, TOF) the λ uncertainty stays on the TOF axis and the angles do not depend on t0 or L1. Simulated NaCl, one run, given cell: 104 of 132 peaks indexed (32 × chance) against 71 of 416 (4 ×) in Q. Tests: `python -m pytest tests` (synthetic, no Mantid) |
 | `--norm vanadium.nxs` | normalisation from the vanadium: spectrum × transmission of the detector depth × voxel efficiency |
 | `--out STEM` | stem of the output files |
 

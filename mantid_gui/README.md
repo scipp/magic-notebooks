@@ -109,6 +109,9 @@ it the file is a plain CODA file for scipp.
      (`--t0 chopper`), λ band and 2θ cut proposed by step 2 from the data
      (the proposed values then show greyed in the empty fields), cell searched
      for. Type a value only to override it;
+   - **peak search** (`--peak-space`): *Q space* (FindPeaksMD, the default) or
+     *detector (γ, ν, TOF)*, where the found peaks are also drawn on the
+     Detector tab;
    - **keep MD**;
    - **extra** for any other option, e.g. `--ub-per-run`, `--peak-sigmas 3,4` or `--gamma 60`.
 
@@ -118,7 +121,7 @@ it the file is a plain CODA file for scipp.
 
 | Tab | Filled by | Shows |
 |---|---|---|
-| Detector events (TOF) | 1 Load | The Laue pattern of bank A or B in detector angles: γ = atan2(x, z), the horizontal angle from the beam (the same angle as the bank angle), and ν = atan2(y, √(x²+z²)), the elevation. The depth is lost in (γ, ν), so it has its own slider. On bank A it steps through the 32 depth levels of the voxel numbering; on bank B through 32 shells in distance from the vertical axis. "all depths" sums them. The TOF slider moves a window of the chosen width from TOF min to TOF max. There are also a log-scale switch and a pixel size, and the TOF spectrum with the window is shown below. |
+| Detector events (TOF) | 1 Load | The Laue pattern of bank A or B in detector angles: γ = atan2(x, z), the horizontal angle from the beam (the same angle as the bank angle), and ν = atan2(y, √(x²+z²)), the elevation. The depth is lost in (γ, ν), so it has its own slider. On bank A it steps through the 32 depth levels of the voxel numbering; on bank B through 32 shells in distance from the vertical axis. "all depths" sums them. The TOF slider moves a window of the chosen width from TOF min to TOF max. There are also a log-scale switch and a pixel size, and the TOF spectrum with the window is shown below. **found peaks** (after 4 Find peaks with peak search = detector): white + on the peaks whose TOF is in the window. |
 | Q space | 4 Find peaks, 6 Index, 7 Cell | A 2D slice of Q_sample perpendicular to a normal. The normal can be Qx, Qy or Qz, a reciprocal-lattice direction [h k l] of the run's UB (e.g. [0 0 1] for the plane perpendicular to c*), or any vector in Q_sample. The slider moves the slice along the normal from −box to +box, with a chosen thickness. **Display found peaks** draws the FindPeaksMD/CentroidPeaksMD peaks as circles (red = indexed, orange = not). **Display predicted peaks** draws the nodes of the UB (centring applied, only where the detector reaches) as dashed magenta circles, optionally with hkl labels. A circle is the cut of a sphere of radius r around the peak by the slab. It is largest when the slice goes through the peak's centre. While the slider moves, the picture is a coarse 3D binning; when it is released, that slab alone is binned finely (BinMD with one bin along the normal). Events need keep MD. |
 | Normalisation | 8 Normalisation | The vanadium depth model: Φ(λ), the transmission in front of a voxel against depth, and the voxel efficiency. |
 | Intensities | 9 Integrate | Any column against any other (d, λ, 2θ, coverage, I, σ, I/σ), coloured by run, with σ error bars on I and on I/(kF²). |
