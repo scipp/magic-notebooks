@@ -64,6 +64,29 @@ window is built when it is first opened).
   3D view; the plain wheel zooms) sets the alpha of the weakest voxels, rising
   to 1 for the strongest, which are drawn last; **see through** switches the
   depth test off, so strong peaks deep in the detector show through.
+  **Peaks in (γ, ν, TOF)** (Dec 2026): **Find peaks** searches the selected
+  banks and segments (none selected = all), each segment on its own at its
+  bank angle, with the search of the reduction (`detector_peaks.py`, the same
+  as `magic_workflow.py --peak-space detector`). Parameters:
+  - **pixel**: γ/ν bin; the depth is summed;
+  - **TOF dt/t**: logarithmic bins of the *raw* TOF from 1 ms to the end of
+    the frame, without t0 or unwrapping;
+  - **threshold z**: empty = the ladder 5…50;
+  - **min net**: counts above the background a peak needs.
+
+  The peaks are drawn in 3D (cyan; the one selected in the table red;
+  **show peaks**) and listed in the **Peaks** tab below the 3D view: bank,
+  segment, ω, A, γ, ν, TOF, net, z. The table sorts by any column. A click
+  on a row shows that segment with a TOF window around the peak.
+  **Export…** writes the list as CSV, the input of the indexing to come.
+  On the same file the reduction finds the same peaks, apart from those
+  outside its time window (`tests/test_same_peaks.py`).
+
+  Simulated files: when the converter drew more events than McStas had
+  rays (`--events-per-weight` too high; it warns "more than 3 draws per
+  McStas event"), each ray is copied many times. A few rays then look like a
+  peak and z is far too high. Raise **min net**, or convert with fewer events
+  per weight.
 - **3D** (tab next to Values/Plot/Attributes, opened when NXinstrument is
   selected): the components from their NXtransformations chains (origin =
   sample, z along the beam), the beam line through them, and the banks at the
@@ -109,6 +132,9 @@ it the file is a plain CODA file for scipp.
      (`--t0 chopper`), λ band and 2θ cut proposed by step 2 from the data
      (the proposed values then show greyed in the empty fields), cell searched
      for. Type a value only to override it;
+   - **peak search** (`--peak-space`): *Q space* (FindPeaksMD, the default) or
+     *detector (γ, ν, TOF)*, where the found peaks are also drawn on the
+     Detector tab;
    - **keep MD**;
    - **extra** for any other option, e.g. `--ub-per-run`, `--peak-sigmas 3,4` or `--gamma 60`.
 
@@ -118,7 +144,7 @@ it the file is a plain CODA file for scipp.
 
 | Tab | Filled by | Shows |
 |---|---|---|
-| Detector events (TOF) | 1 Load | The Laue pattern of bank A or B in detector angles: γ = atan2(x, z), the horizontal angle from the beam (the same angle as the bank angle), and ν = atan2(y, √(x²+z²)), the elevation. The depth is lost in (γ, ν), so it has its own slider. On bank A it steps through the 32 depth levels of the voxel numbering; on bank B through 32 shells in distance from the vertical axis. "all depths" sums them. The TOF slider moves a window of the chosen width from TOF min to TOF max. There are also a log-scale switch and a pixel size, and the TOF spectrum with the window is shown below. |
+| Detector events (TOF) | 1 Load | The Laue pattern of bank A or B in detector angles: γ = atan2(x, z), the horizontal angle from the beam (the same angle as the bank angle), and ν = atan2(y, √(x²+z²)), the elevation. The depth is lost in (γ, ν), so it has its own slider. On bank A it steps through the 32 depth levels of the voxel numbering; on bank B through 32 shells in distance from the vertical axis. "all depths" sums them. The TOF slider moves a window of the chosen width from TOF min to TOF max. There are also a log-scale switch and a pixel size, and the TOF spectrum with the window is shown below. **found peaks** (after 4 Find peaks with peak search = detector): white + on the peaks whose TOF is in the window. |
 | Q space | 4 Find peaks, 6 Index, 7 Cell | A 2D slice of Q_sample perpendicular to a normal. The normal can be Qx, Qy or Qz, a reciprocal-lattice direction [h k l] of the run's UB (e.g. [0 0 1] for the plane perpendicular to c*), or any vector in Q_sample. The slider moves the slice along the normal from −box to +box, with a chosen thickness. **Display found peaks** draws the FindPeaksMD/CentroidPeaksMD peaks as circles (red = indexed, orange = not). **Display predicted peaks** draws the nodes of the UB (centring applied, only where the detector reaches) as dashed magenta circles, optionally with hkl labels. A circle is the cut of a sphere of radius r around the peak by the slab. It is largest when the slice goes through the peak's centre. While the slider moves, the picture is a coarse 3D binning; when it is released, that slab alone is binned finely (BinMD with one bin along the normal). Events need keep MD. |
 | Normalisation | 8 Normalisation | The vanadium depth model: Φ(λ), the transmission in front of a voxel against depth, and the voxel efficiency. |
 | Intensities | 9 Integrate | Any column against any other (d, λ, 2θ, coverage, I, σ, I/σ), coloured by run, with σ error bars on I and on I/(kF²). |

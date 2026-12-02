@@ -299,16 +299,14 @@ def pick_for(seg):
 
 
 # --------------------------------------------------------------- events --
-def bank_counts(handle, bank_path, seg=None, tof=None, block=20_000_000):
-    """Events per pixel of a bank (weighted if the file has weights) within
-    a segment and a TOF window (µs), plus the TOF histogram of them."""
-    xyz, numbers = bank_pixels(handle, bank_path)
+def _events(handle, bank_path, seg=None, block=20_000_000):
+    """The events of a bank within a segment, in blocks: (pixel index into
+    bank_pixels, TOF in µs, weight or None).  Events whose id is not a pixel
+    of the bank are left out."""
+    _, numbers = bank_pixels(handle, bank_path)
     ev = event_group(handle, bank_path)
-    counts = np.zeros(len(numbers))
-    hist_edges = np.linspace(0, 71_500, 287)
-    hist = np.zeros(len(hist_edges) - 1)
     if ev is None or "event_id" not in ev or ev["event_id"].shape[0] == 0:
-        return counts, hist_edges, hist
+        return
     first, last = 0, ev["event_id"].shape[0]
     if seg is not None and "event_index" in ev and "event_time_zero" in ev:
         zero = np.asarray(ev["event_time_zero"][()], dtype=float)
@@ -329,17 +327,45 @@ def bank_counts(handle, bank_path, seg=None, tof=None, block=20_000_000):
         t = np.asarray(ev["event_time_offset"][a:b], dtype=float)*scale
         w = np.asarray(ev["event_weight"][a:b], dtype=float) if weighted \
             else None
-        hist += np.histogram(t, bins=hist_edges, weights=w)[0]
-        if tof is not None:
-            keep = (t >= tof[0]) & (t < tof[1])
-            ids = ids[keep]
-            w = w[keep] if w is not None else None
         pos = np.searchsorted(sorted_numbers, ids)
         pos = np.clip(pos, 0, len(sorted_numbers) - 1)
         good = sorted_numbers[pos] == ids
-        counts += np.bincount(order[pos[good]], weights=None if w is None
-                              else w[good], minlength=len(numbers))
+        yield order[pos[good]], t[good], (w[good] if w is not None else None)
+
+
+def bank_counts(handle, bank_path, seg=None, tof=None, block=20_000_000):
+    """Events per pixel of a bank (weighted if the file has weights) within
+    a segment and a TOF window (µs), plus the TOF histogram of them."""
+    _, numbers = bank_pixels(handle, bank_path)
+    counts = np.zeros(len(numbers))
+    hist_edges = np.linspace(0, 71_500, 287)
+    hist = np.zeros(len(hist_edges) - 1)
+    for pixel, t, w in _events(handle, bank_path, seg, block):
+        hist += np.histogram(t, bins=hist_edges, weights=w)[0]
+        if tof is not None:
+            keep = (t >= tof[0]) & (t < tof[1])
+            pixel, w = pixel[keep], (w[keep] if w is not None else None)
+        counts += np.bincount(pixel, weights=w, minlength=len(numbers))
     return counts, hist_edges, hist
+
+
+def bank_picture(handle, bank_path, seg, flat, edges, block=20_000_000):
+    """Events of a bank within a segment, histogrammed into picture pixels x
+    TOF bins: flat[pixel] is the picture pixel of each pixel of the bank (-1
+    = left out), edges the TOF bin edges (µs).  Returns (n_pictures, n_tof).
+    """
+    flat = np.asarray(flat, dtype=np.int64)
+    n_pictures = int(flat.max()) + 1 if flat.size and flat.max() >= 0 else 0
+    n_tof = len(edges) - 1
+    image = np.zeros(n_pictures*n_tof)
+    for pixel, t, w in _events(handle, bank_path, seg, block):
+        cell = flat[pixel]
+        k = np.searchsorted(edges, t, side="right") - 1
+        keep = (cell >= 0) & (k >= 0) & (k < n_tof)
+        image += np.bincount(cell[keep]*n_tof + k[keep],
+                             weights=None if w is None else w[keep],
+                             minlength=image.size)
+    return image.reshape(n_pictures, n_tof)
 
 
 # ------------------------------------------------------------- monitors --

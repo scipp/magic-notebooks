@@ -80,6 +80,12 @@ class FakeEngine(engine_module.Engine):
                 state["box"] = 8.0
                 state["_g"] = np.vstack([g[pick], np.zeros((12, 3), int)])
                 state["md"] = "wf_%s_md" % tag
+                if getattr(self.settings, "peak_space", "q") == "detector":
+                    if getattr(self, "_det", None) is None:
+                        self.detector_events(tag, emit=lambda *_: None)
+                    spots = np.array(self._spots)
+                    state["det_peaks"] = dict(gamma=spots[:, 0],
+                                              nu=spots[:, 1], tof=spots[:, 2])
                 print("   %-14s %d peaks" % (tag, len(state["q"])))
             if name == "index":
                 state["basis"] = ub
@@ -138,6 +144,7 @@ class FakeEngine(engine_module.Engine):
         edges = np.linspace(20000, 90000, n_tof + 1)
         banks = {}
         start = 0
+        self._spots = []
         # bank A: a cylinder sector 15..125 deg, 32 depth levels; bank B: a
         # smaller one on the other side, further out
         for letter, (g0, g1, r0, cols, rows, levels) in {
@@ -160,6 +167,8 @@ class FakeEngine(engine_module.Engine):
                 near = (g_deg - gc)**2 + (n_deg - nc)**2 < 0.8
                 weight = np.exp(-0.15*level[near])
                 counts[near, k] += rng.poisson(20*weight)
+                if letter == "a":
+                    self._spots.append((gc, nc, 0.5*(edges[k] + edges[k + 1])))
             depth = np.array([rho.ravel()[level == n].mean()
                               for n in range(levels)])
             l2 = np.sqrt(x*x + y*y + z*z).ravel()

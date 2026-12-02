@@ -36,7 +36,7 @@ STEP_TITLES = {
     "load": "1. Load files",
     "propose": "2. Propose 2θ cut and λ band",
     "prepare": "3. Prepare (cuts, goniometer)",
-    "peaks": "4. Find peaks (Q space)",
+    "peaks": "4. Find peaks",
     "resolution": "5. Resolution function",
     "index": "6. Index (orientation)",
     "cell": "7. Refine cell and UB",
@@ -105,6 +105,7 @@ class Settings:
         self.unwrap = "auto"
         self.idf = ""
         self.norm_model = "depth"
+        self.peak_space = "q"        # step 4: q (FindPeaksMD) or detector
         self.out = "gui_run"
         self.workdir = os.getcwd()
         self.keep_md = True
@@ -126,6 +127,8 @@ class Settings:
             args += ["--unwrap", self.unwrap.strip()]
         if self.idf.strip():
             args += ["--idf", self.idf.strip()]
+        if self.peak_space and self.peak_space != "q":
+            args += ["--peak-space", self.peak_space]
         if self.vanadium:
             args += ["--norm", self.vanadium]
             if self.norm_model:
@@ -341,7 +344,8 @@ class Engine:
         out = dict(R=rotation, sign=sign, t0=t0,
                    l1=float(state.get("l1") or 0.0),
                    convert=float(getattr(self.mw, "_CONVERT", 3.956e-3)),
-                   band=self.mw.SHARED.get("lam"), ub=None)
+                   band=self.mw.SHARED.get("lam"), ub=None,
+                   found=state.get("det_peaks"))
         ub = self._ub(tag)
         if ub is not None:
             band = out["band"] or (0.5, 3.0)

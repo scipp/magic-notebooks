@@ -32,7 +32,7 @@ NEXUS = "NeXus (*.nxs *.hdf *.h5 *.nx5);;all files (*)"
 
 # which views a step changes
 REFRESH = {"load": ["detector"], "propose": [], "prepare": ["detector"],
-           "peaks": ["q"], "resolution": [], "index": ["q", "stats", "detector"],
+           "peaks": ["q", "detector"], "resolution": [], "index": ["q", "stats", "detector"],
            "cell": ["q", "detector"], "normalise": ["norm"],
            "integrate": ["intensity"], "save": ["stats"]}
 
@@ -212,6 +212,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.f_lam.setPlaceholderText(self.AUTO_PROPOSED)
         self.f_tth.setPlaceholderText(self.AUTO_PROPOSED)
         self.f_unwrap = QtWidgets.QLineEdit(s.unwrap)
+        self.f_peaks = QtWidgets.QComboBox()
+        self.f_peaks.addItem("Q space (FindPeaksMD)", "q")
+        self.f_peaks.addItem("detector (γ, ν, TOF)", "detector")
         self.f_norm = QtWidgets.QComboBox()
         self.f_norm.addItems(["depth", "groups"])
         self.f_idf = QtWidgets.QLineEdit("")
@@ -229,6 +232,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "proposed by step 2", self.f_tth: "--two-theta-min; empty = "
             "proposed by step 2", self.f_unwrap: "--unwrap auto|ms; empty = off",
             self.f_idf: "--idf; empty = the geometry embedded in the files",
+            self.f_peaks: "--peak-space: where step 4 looks for peaks.  "
+            "Detector: in γ, ν and TOF of each run (the found peaks are "
+            "drawn on the Detector tab), then converted to Q for indexing",
             self.f_out: "--out, stem of the files written in the working "
             "directory"}
         for w, t in tips.items():
@@ -238,6 +244,7 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("t0 (µs)", self.f_t0)
         form.addRow("λ band (Å)", self.f_lam)
         form.addRow("2θ min (deg)", self.f_tth)
+        form.addRow("peak search", self.f_peaks)
         form.addRow("unwrap", self.f_unwrap)
         form.addRow("norm model", self.f_norm)
         form.addRow("IDF", self.f_idf)
@@ -363,6 +370,7 @@ class MainWindow(QtWidgets.QMainWindow):
         s.two_theta_min = self.f_tth.text()
         s.unwrap = self.f_unwrap.text()
         s.norm_model = self.f_norm.currentText()
+        s.peak_space = self.f_peaks.currentData() or "q"
         s.idf = self.f_idf.text()
         s.out = self.f_out.text()
         s.workdir = self.working_directory()
