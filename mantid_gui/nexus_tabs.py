@@ -365,6 +365,15 @@ class DetectorsTab(QtWidgets.QWidget):
         self.empty = QtWidgets.QCheckBox("empty voxels (grey)")
         form.addRow("", self.empty)
         sl.addLayout(form)
+        self.view_mode = QtWidgets.QComboBox()
+        self.view_mode.addItems(["detector (x, y, z)", "γ, ν, TOF"])
+        self.view_mode.setToolTip(
+            "detector: the events on the voxels where they are.\n"
+            "γ, ν, TOF: the events binned as the peak search bins them\n"
+            "(pixel and TOF dt/t of 'peaks' below, log TOF), each segment at\n"
+            "its own bank angle; the found peaks sit where they were found")
+        self.view_mode.currentIndexChanged.connect(lambda *_: self.draw())
+        form.addRow("view", self.view_mode)
         go = QtWidgets.QPushButton("Draw")
         go.setStyleSheet("font-weight: bold; padding: 4px;")
         go.clicked.connect(self.draw)
@@ -579,6 +588,8 @@ class DetectorsTab(QtWidgets.QWidget):
         segs = [self.segs[k] for k in picked] if picked else \
             (self.segs or [None])
         tof = (1e3*self.tof_lo.value(), 1e3*self.tof_hi.value())
+        if self.view_mode.currentIndex() == 1:
+            return self._draw_angles(paths, segs, picked, tof)
         points, values, hist_total, edges = [], [], None, None
         lines = []
         self.scene.clear()
@@ -945,29 +956,176 @@ class DetectorsTab(QtWidgets.QWidget):
         self._spin_to_span()
         self.draw()
 
-    def _draw_peaks(self, paths, segs, tof):
-        """Markers of the found peaks in the TOF window of what is drawn."""
+    def _draw_peaks(self, paths, segs, tof, place=None):
+        """Markers of the peaks in the TOF window of what is drawn: found
+        cyan, predicted (by the UB) magenta, the one selected in the table
+        red.  place(peak) -> its 3D position (default: its voxels)."""
         if not self.peaks or not self.show_peaks.isChecked():
             return None
+        place = place or (lambda p: p["xyz"])
         wanted = {None if s is None else s["index"] for s in segs}
-        near, chosen = [], None
+        found, predicted, chosen = [], [], None
         for k, p in enumerate(self.peaks):
             if p["path"] not in paths or p["segment"] not in wanted:
                 continue
             if not tof[0] <= p["tof"] <= tof[1]:
                 continue
             if k == self.selected_peak:
-                chosen = p["xyz"]
+                chosen = place(p)
+            elif p.get("predicted"):
+                predicted.append(place(p))
             else:
-                near.append(p["xyz"])
-        if near:
-            self.scene.points(np.array(near), color=(0.2, 1.0, 1.0, 1.0),
+                found.append(place(p))
+        if predicted:
+            self.scene.points(np.array(predicted), color=(1.0, 0.3, 1.0, 1.0),
+                              size=8, see_through=True)
+        if found:
+            self.scene.points(np.array(found), color=(0.2, 1.0, 1.0, 1.0),
                               size=12, see_through=True)
         if chosen is not None:
             self.scene.points(np.array([chosen]), color=(1.0, 0.1, 0.1, 1.0),
                               size=18, see_through=True)
-        return "%d found peaks in this window" % (len(near) +
-                                                  (chosen is not None))
+        text = "%d found peaks" % (len(found) + (chosen is not None))
+        if predicted:
+            text += ", %d predicted reflections" % len(predicted)
+        return text + " in this window"
+
+    def _draw_angles(self, paths, segs, picked, tof):
+        """The events in (gamma, nu, TOF), binned as the peak search bins
+        them: picture pixel in gamma and nu (each segment at its bank
+        angle), logarithmic TOF bins; one point per bin with events."""
+        h = self.handle
+        pixel, step = self.peak_pixel.value(), self.peak_step.value()
+        lo = max(tof[0], detector_peaks.TOF_START)
+        hi = min(tof[1], detector_peaks.FRAME_US)
+        self.scene.clear()
+        self.cloud = None
+        lines, cols = [], []
+        hist_total = edges_s = None
+        if hi > lo*(1 + step):
+            edges = detector_peaks.tof_edges(lo, hi, step)
+            for path in paths:
+                for seg in segs:
+                    counts, edges_s, hist = geo.bank_counts(h, path, seg, tof)
+                    hist_total = hist if hist_total is None else \
+                        hist_total + hist
+                    xyz, _ = geo.bank_positions(h, path, geo.pick_for(seg))
+                    g, n = detector_peaks.angles(*xyz.T)
+                    flat, shape, corner = detector_peaks.pixel_map(g, n, pixel)
+                    pic = geo.bank_picture(h, path, seg, flat, edges)
+                    ip, it = np.nonzero(pic)
+                    if not len(ip):
+                        continue
+                    ig, inu = np.divmod(ip, shape[1])
+                    cols.append(np.column_stack([
+                        corner[0] + (ig + 0.5)*pixel,
+                        corner[1] + (inu + 0.5)*pixel,
+                        np.sqrt(edges[it]*edges[it + 1]), pic[ip, it]]))
+        data = np.vstack(cols) if cols else np.zeros((0, 4))
+        vmin, vmax = self._number(self.vmin), self._number(self.vmax)
+        floor = vmin
+        if floor is None and len(data):
+            # by default the bins well above the typical one: the peaks,
+            # not the background that would hide them
+            floor = max(3.0, 10.0*float(np.median(data[:, 3])))
+            lines.append("bins with >= %g events (10 x the median; 'min' "
+                         "sets another)" % floor)
+        if floor is not None:
+            data = data[data[:, 3] >= floor]
+        cap = 300_000 if view3d.BACKEND == "opengl" else view3d.MPL_POINTS
+        if len(data) > cap:
+            lines.append("the %d strongest of %d bins shown (raise min to "
+                         "see the rest)" % (cap, len(data)))
+            data = data[np.argsort(-data[:, 3], kind="stable")[:cap]]
+        # one box: each axis scaled to [-2, 2]; TOF on a log scale
+        peaks_in = [p for p in self.peaks if p["path"] in paths
+                    and lo <= p["tof"] <= hi] if self.show_peaks.isChecked() \
+            else []
+        g_all = np.concatenate([data[:, 0], [p["gamma"] for p in peaks_in]])
+        n_all = np.concatenate([data[:, 1], [p["nu"] for p in peaks_in]])
+        if not len(g_all):
+            self.bar_fig.clear()
+            self.bar_canvas.draw_idle()
+            self.scene.show_all()
+            self.info.setText("<small>no events in this window</small>")
+            return
+        box = [(float(g_all.min()), float(g_all.max())),
+               (float(n_all.min()), float(n_all.max())),
+               (np.log(lo), np.log(hi))]
+
+        def scale(v, r):
+            return 4.0*(v - r[0])/max(r[1] - r[0], 1e-12) - 2.0
+
+        def place(gamma, nu, t):
+            return np.column_stack([scale(np.asarray(gamma), box[0]),
+                                    scale(np.asarray(nu), box[1]),
+                                    scale(np.log(np.asarray(t)), box[2])])
+        log = self.log.isChecked()
+        cmap = self.cmap.currentText()
+        if len(data):
+            v = data[:, 3]
+            vlo = floor if floor is not None else float(v.min())
+            vhi = vmax if vmax is not None else float(v.max())
+            if log:
+                vlo = max(vlo, 1e-3)
+            self.cloud = self.scene.points(
+                place(data[:, 0], data[:, 1], data[:, 2]), values=v,
+                size=self.size.value(), log=log, cmap=cmap,
+                vmin=np.log10(vlo) if log else vlo,
+                vmax=np.log10(vhi) if log else vhi,
+                opacity=self.opacity.value()/100.0,
+                see_through=self.see_through.isChecked())
+            self._colour_bar(cmap, vlo, vhi, log, "events per (γ, ν, TOF) bin")
+            lines.append("%d (γ, ν, TOF) bins with events, max %.4g per bin"
+                         % (len(v), v.max()))
+        shown = self._draw_peaks(paths, segs, (lo, hi), lambda p: place(
+            [p["gamma"]], [p["nu"]], [p["tof"]])[0])
+        if shown is not None:
+            lines.append(shown)
+        self._angle_box(box)
+        self.scene.show_all()
+        if hist_total is not None:
+            self._plot_spectrum(edges_s, hist_total)
+        segtext = ", ".join(str(k) for k in picked) if picked else "all"
+        self.info.setText(
+            "<small>%s. Segments: %s (each at its bank angle). Pixel %.2f°, "
+            "TOF dt/t %.4f (log), %.2f–%.2f ms. Box: γ across, ν up, TOF in "
+            "depth. Backend: %s.</small>" % (
+                "; ".join(lines), segtext, pixel, step, lo/1e3, hi/1e3,
+                view3d.BACKEND))
+
+    def _angle_box(self, box):
+        """The edges of the [-2, 2] box and the ranges of its axes (OpenGL;
+        matplotlib has its own axes, given the real values as ticks)."""
+        g, n, t = box
+        ticks = np.linspace(-2, 2, 5)
+
+        def real(r, f=lambda v: v):
+            return ["%.4g" % f(r[0] + (x + 2)/4*(r[1] - r[0])) for x in ticks]
+        self.scene.axes("γ (°)", "ν (°)", "TOF (ms, log)",
+                        ticks=(ticks, real(g), real(n),
+                               real(t, lambda v: np.exp(v)/1e3)))
+        if view3d.BACKEND != "opengl":
+            return
+        c = np.array([-2.0, 2.0])
+        grey = (0.7, 0.7, 0.7, 0.5)
+        for a in c:
+            for b in c:
+                self.scene.line(np.array([[-2, a, b], [2, a, b]]), grey)
+                self.scene.line(np.array([[a, -2, b], [a, 2, b]]), grey)
+                self.scene.line(np.array([[a, b, -2], [a, b, 2]]), grey)
+        # OpenGL has no axes: 5 ticks along three edges of the box
+        white = (1, 1, 1, 1)
+        for x, gl_, nl_, tl_ in zip(ticks, real(g), real(n),
+                                    real(t, lambda v: np.exp(v)/1e3)):
+            self.scene.label(np.array([[x, -2.25, -2]]), "%s°" % gl_, white)
+            self.scene.label(np.array([[-2.25, x, -2]]), "%s°" % nl_, white)
+            self.scene.label(np.array([[2.1, -2.25, x]]), "%s ms" % tl_,
+                             white)
+        yellow = (1, 0.9, 0.4, 1)
+        self.scene.label(np.array([[0, -2.7, -2]]), "γ", yellow)
+        self.scene.label(np.array([[-2.7, 0, -2]]), "ν", yellow)
+        self.scene.label(np.array([[2.4, -2.7, 0]]), "TOF (log)", yellow)
 
     def export_peaks(self):
         if not self.peaks:
@@ -1001,7 +1159,7 @@ class DetectorsTab(QtWidgets.QWidget):
                 return True
         return super().eventFilter(obj, event)
 
-    def _colour_bar(self, cmap, lo, hi, log):
+    def _colour_bar(self, cmap, lo, hi, log, label="events per voxel"):
         from matplotlib import colormaps
         from matplotlib.cm import ScalarMappable
         from matplotlib.colors import LogNorm, Normalize
@@ -1011,7 +1169,7 @@ class DetectorsTab(QtWidgets.QWidget):
             Normalize(lo, max(hi, lo + 1e-9))
         self.bar_fig.colorbar(ScalarMappable(norm=norm,
                                              cmap=colormaps[cmap]),
-                              cax=ax, label="events per voxel")
+                              cax=ax, label=label)
         self.bar_canvas.draw_idle()
 
 

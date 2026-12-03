@@ -121,3 +121,33 @@ def test_detectors_tab(tmp_path):
         rows = list(csv.DictReader(open(name)))
         assert len(rows) == 6 and float(rows[0]["tof_us"]) > 0
     del app
+
+
+def test_angle_view(tmp_path):
+    """View 'γ, ν, TOF': the events binned as the search bins them, the
+    found peaks drawn at their (γ, ν, TOF)."""
+    pytest.importorskip("PyQt5")
+    from qt_compat import QtWidgets
+    import view3d
+    import nexus_tabs
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    f_nxs = make_file(tmp_path / "a.nxs")
+    with h5py.File(f_nxs, "r") as h:
+        tab = nexus_tabs.DetectorsTab()
+        tab.set_file(h, str(f_nxs))
+        tab.peak_z.setText("20")
+        tab.find_peaks()
+        tab.segments.item(0).setSelected(True)
+        tab.view_mode.setCurrentIndex(1)
+        tab.draw()
+        text = tab.info.text()
+        assert "(γ, ν, TOF) bins" in text and "3 found peaks" in text, text
+        assert tab.cloud is not None
+        pos = tab.cloud["pos"]
+        assert np.abs(pos).max() <= 2.0 + 1e-9         # the [-2, 2] box
+        if view3d.BACKEND != "opengl":
+            labels = [t.get_text() for t in tab.scene.ax.get_yticklabels()]
+            assert any(lab for lab in labels)           # real gamma values
+        tab.view_mode.setCurrentIndex(0)                # back: no error
+        tab.draw()
+    del app

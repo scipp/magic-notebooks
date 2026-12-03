@@ -191,6 +191,22 @@ class Scene3D(QtWidgets.QWidget):
                          alpha=color[3] if len(color) > 3 else 1,
                          lw=width)
 
+    def axes(self, x, y, z, ticks=None):
+        """Names of the data axes x, y, z (shown as screen depth, across and
+        up, as everything here: (x, y, z) -> (z, x, y)).  ticks: (positions,
+        labels of x, of y, of z), for axes whose coordinates are scaled.
+        matplotlib labels its axes; OpenGL has none, the caller labels."""
+        if BACKEND == "opengl":
+            return
+        self.ax.set_xlabel(z)
+        self.ax.set_ylabel(x)
+        self.ax.set_zlabel(y)
+        if ticks is not None:
+            pos, lx, ly, lz = ticks
+            self.ax.set_xticks(pos, lz)
+            self.ax.set_yticks(pos, lx)
+            self.ax.set_zticks(pos, ly)
+
     def label(self, xyz, text, color=(1, 1, 1, 1)):
         p = _swap(xyz)[0]
         if BACKEND == "opengl":
