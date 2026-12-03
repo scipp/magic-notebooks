@@ -64,6 +64,18 @@ window is built when it is first opened).
   3D view; the plain wheel zooms) sets the alpha of the weakest voxels, rising
   to 1 for the strongest, which are drawn last; **see through** switches the
   depth test off, so strong peaks deep in the detector show through.
+  **view** (Dec 2026) switches the 3D picture:
+  - *detector (x, y, z)*: the events on the voxels where they are;
+  - *γ, ν, TOF*: the events binned as the peak search bins them (**pixel**
+    and **TOF dt/t** of the peak search, log TOF). Each segment is at its
+    own bank angle. γ runs across, ν up, TOF in depth, each axis scaled to
+    one box, with the real values on the ticks.
+    - The found peaks (cyan), the predicted reflections (magenta) and the
+      selected one (red) sit where they were found or predicted.
+    - Without a **min**, only bins above 10 × the median are drawn (the
+      peaks, not the background that would hide them).
+    - Both views use OpenGL (pyqtgraph + PyOpenGL), or matplotlib without
+      it.
   **Peaks in (γ, ν, TOF)** (Dec 2026): **Find peaks** searches the selected
   banks and segments (none selected = all), each segment on its own at its
   bank angle, with the search of the reduction (`detector_peaks.py`, the same
