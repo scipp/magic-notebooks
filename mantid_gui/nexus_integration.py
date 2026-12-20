@@ -121,29 +121,45 @@ def build_vanadium(v_handle, e_handle, bank_path, seg, inst, voxels,
                          % (label, len(use)))
         total = np.zeros(n_vox)
         hist = np.zeros(n_layers*N_LAMBDA)
+        # CHANGED (20 Dec 2026): the variances too (sum of w^2 / scale^2);
+        # the counts are per scale, so they are no longer Poisson counts
+        t_var = np.zeros(n_vox)
+        h_var = np.zeros(n_layers*N_LAMBDA)
         for s in use:
             scale, what = segment_scale(handle, path, s, how)
             t_sum = np.zeros(n_vox)
             h_sum = np.zeros(n_layers*N_LAMBDA)
+            t_sq = np.zeros(n_vox)
+            h_sq = np.zeros(n_layers*N_LAMBDA)
             for vox, t, w in geo._events(handle, path, s):
                 t_sum += np.bincount(vox, weights=w, minlength=n_vox)
+                w2 = None if w is None else w*w
+                t_sq += np.bincount(vox, weights=w2, minlength=n_vox)
                 lam = _lambda(inst, t, voxels.l2[vox])
                 k = np.floor((lam - edges[0])/(edges[1] - edges[0])).astype(
                     int)
                 ok = (k >= 0) & (k < N_LAMBDA)
-                h_sum += np.bincount(voxels.layer[vox[ok]]*N_LAMBDA + k[ok],
+                cell = voxels.layer[vox[ok]]*N_LAMBDA + k[ok]
+                h_sum += np.bincount(cell,
                                      weights=None if w is None else w[ok],
                                      minlength=n_layers*N_LAMBDA)
+                h_sq += np.bincount(cell,
+                                    weights=None if w2 is None else w2[ok],
+                                    minlength=n_layers*N_LAMBDA)
             total += sign*t_sum/scale
             hist += sign*h_sum/scale
-        return total, hist, len(use)
+            t_var += t_sq/scale**2
+            h_var += h_sq/scale**2
+        return total, hist, len(use), t_var, h_var
 
-    total, hist, n_v = collect(v_handle, path_v, 1.0, "vanadium")
+    total, hist, n_v, t_var, h_var = collect(v_handle, path_v, 1.0,
+                                             "vanadium")
     notes.append("vanadium: %d segment(s) at this A" % n_v)
     if e_handle is not None:
         path_e = bank_path_in(e_handle, bank_path)
         if path_e is not None:
-            t_e, h_e, n_e = collect(e_handle, path_e, -1.0, "empty")
+            t_e, h_e, n_e, tv_e, hv_e = collect(e_handle, path_e, -1.0,
+                                                "empty")
             ratio = -t_e.sum()/max(total.sum(), 1e-300)
             if ratio > max_empty:
                 notes.append(
@@ -154,11 +170,13 @@ def build_vanadium(v_handle, e_handle, bank_path, seg, inst, voxels,
                     % (100*ratio))
             else:
                 total, hist = total + t_e, hist + h_e
+                t_var, h_var = t_var + tv_e, h_var + hv_e
                 notes.append("empty subtracted from the vanadium (%d "
                              "segment(s), %.0f %% of its counts)"
                              % (n_e, 100*ratio))
     return pin.Vanadium(total, hist.reshape(n_layers, N_LAMBDA),
-                        voxels.layer, edges)
+                        voxels.layer, edges, total_var=t_var,
+                        layer_var=h_var.reshape(n_layers, N_LAMBDA))
 
 
 def empty_ratio(v_handle, e_handle, bank_path, how="monitor"):

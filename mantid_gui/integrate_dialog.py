@@ -94,8 +94,9 @@ class IntegrateDialog(QtWidgets.QDialog):
             "a vanadium run with the same choppers.  It gives, per voxel, the "
             "incident spectrum x the efficiency x the solid angle; these "
             "belong to the voxel, not to 2θ (the bank turns about the "
-            "sample), so it applies at every bank angle.  The segment with "
-            "the same bank angle is used when there is one")
+            "sample), so it applies at every bank angle.  All its bank "
+            "angles are summed (more statistics), or only the segment with "
+            "the same bank angle (see the box below)")
         self.empty.setToolTip(
             "an empty-container run: subtracted from the sample in the same "
             "regions and from the vanadium (unless it is almost as strong as "
@@ -105,6 +106,18 @@ class IntegrateDialog(QtWidgets.QDialog):
         self.sub_vanadium = QtWidgets.QCheckBox(
             "subtract empty from the vanadium")
         self.sub_vanadium.setChecked(True)
+        self.v_all = QtWidgets.QCheckBox(
+            "vanadium: sum all its bank angles")
+        self.v_all.setChecked(True)
+        self.v_all.setToolTip(
+            "the efficiency, solid angle and spectrum of a voxel do not "
+            "depend on the bank angle, so every vanadium segment (each per "
+            "its own monitor) is summed: more statistics.  The log then "
+            "gives the ratio of the vanadium counts between the bank angles "
+            "per group of voxels: it should be 1; a departure means "
+            "something that depends on the angle (background, the vanadium's "
+            "own angular dependence).  Unticked: only the vanadium segment(s) "
+            "at the bank angle of each sample segment")
         self.lorentz = QtWidgets.QCheckBox("Lorentz sin²θ/λ⁴")
         self.lorentz.setChecked(True)
         self.scale_by = QtWidgets.QComboBox()
@@ -114,11 +127,12 @@ class IntegrateDialog(QtWidgets.QDialog):
                                  "no monitor), or the number of pulses")
         grid.addWidget(self.sub_sample, 2, 0, 1, 3)
         grid.addWidget(self.sub_vanadium, 3, 0, 1, 3)
-        grid.addWidget(self.lorentz, 4, 0, 1, 2)
+        grid.addWidget(self.v_all, 4, 0, 1, 3)
+        grid.addWidget(self.lorentz, 5, 0, 1, 2)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("scale by"))
         row.addWidget(self.scale_by)
-        grid.addLayout(row, 5, 0, 1, 3)
+        grid.addLayout(row, 6, 0, 1, 3)
         ll.addWidget(box)
 
         # ---- shape
@@ -443,6 +457,10 @@ class IntegrateDialog(QtWidgets.QDialog):
         paths = {k[0] for k in groups}
         live = self._live(paths)
         seg_of = {p: geo.segments(self.tab.handle, p) for p in paths}
+        v_all = self.v_all.isChecked()
+        if v_handle is not None and v_all:
+            for path in sorted(paths):
+                self._vanadium_angles(v_handle, path, how)
         vcache = {}
         results = {}
         notes = []
@@ -457,7 +475,7 @@ class IntegrateDialog(QtWidgets.QDialog):
                 continue
             vanadium = None
             if v_handle is not None:
-                key = (path, None if seg is None else seg.get("a"))
+                key = (path, None if seg is None or v_all else seg.get("a"))
                 if key not in vcache:
                     xyz, _ = geo.bank_positions(self.tab.handle, path,
                                                 geo.pick_for(seg))
@@ -466,9 +484,12 @@ class IntegrateDialog(QtWidgets.QDialog):
                     vnotes = []
                     vcache[key] = ni.build_vanadium(
                         v_handle, e_handle if sub_vanadium else None, path,
-                        seg, inst, voxels, band, how, vnotes)
+                        None if v_all else seg, inst, voxels, band, how,
+                        vnotes)
                     for n in vnotes:
-                        self.say("  A %s: %s" % ("-" if key[1] is None else "%g" % key[1], n))
+                        self.say("  A %s: %s" % (
+                            "all" if v_all else "-" if key[1] is None
+                            else "%g" % key[1], n))
                 vanadium = vcache[key]
             out = ni.integrate(
                 self.tab.handle, path, seg, [c for _, c in use], shape, inst,
@@ -482,6 +503,28 @@ class IntegrateDialog(QtWidgets.QDialog):
         for n in sorted(set(notes)):
             self.say("  " + n)
         self._finish(results)
+
+    def _vanadium_angles(self, v_handle, path, how):
+        """The vanadium counts per scale at each bank angle against the
+        first, per group of 4096 voxels (nexus_integration.vanadium_check):
+        1 when the counts belong to the voxel alone."""
+        try:
+            path_v = ni.bank_path_in(v_handle, path)
+            check = ni.vanadium_check(v_handle, path_v, how) \
+                if path_v else None
+        except Exception as trouble:
+            self.say("  vanadium per bank angle: %s" % trouble)
+            return
+        if check is None:
+            self.say("  vanadium %s: one bank angle only"
+                     % path.split("/")[-1])
+            return
+        labels, ratio, spread = check
+        self.say("  vanadium %s, counts per scale against the first bank "
+                 "angle (median over voxel groups ± spread):"
+                 % path.split("/")[-1])
+        for lab, r, s in zip(labels, ratio, spread):
+            self.say("    %s: %.4f ± %.4f" % (lab, r, s))
 
     def _band_for(self, rows, inst):
         lam = np.array([r["lam"] for r in rows])

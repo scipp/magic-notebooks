@@ -384,8 +384,16 @@ class Vanadium:
     """T_v (counts per voxel, all lambda) and s_layer(lambda) (per A, per
     unit T of the layer), from a vanadium (minus empty) per bank angle."""
 
-    def __init__(self, total, layer_hist, layer, lam_edges, smooth=1):
+    def __init__(self, total, layer_hist, layer, lam_edges, smooth=1,
+                 total_var=None, layer_var=None):
+        """total_var, layer_var: the variances of total and layer_hist.
+        Without them total and layer_hist are taken as raw counts (variance
+        = value).  CHANGED (20 Dec 2026): they are needed as soon as the
+        vanadium is divided by its monitor (build_vanadium): the Poisson
+        error of counts per monitor (~1e-3 each) came out as sqrt(2)."""
         self.total = np.clip(np.asarray(total, dtype=float), 0, None)
+        self.total_var = self.total if total_var is None else np.clip(
+            np.asarray(total_var, dtype=float), 0, None)
         self.layer = np.asarray(layer)
         self.lam_edges = np.asarray(lam_edges, dtype=float)
         hist = np.clip(np.asarray(layer_hist, dtype=float), 0, None)
@@ -400,6 +408,11 @@ class Vanadium:
         self.spectrum = hist/np.maximum(per_layer[:, None], 1e-12) / \
             width[None, :]
         self.layer_counts = hist.sum(axis=1)
+        # effective counts of a layer: (sum)^2 / variance (= the counts when
+        # these are raw counts)
+        var = self.layer_counts if layer_var is None else np.clip(
+            np.asarray(layer_var, dtype=float), 0, None).sum(axis=1)
+        self.layer_effective = self.layer_counts**2/np.maximum(var, 1e-300)
 
     def expected(self, peak, vox, lam):
         """V (vanadium counts per A) of each peak's footprint (pairs peak
@@ -415,12 +428,16 @@ class Vanadium:
         s[(x < centres[0]) | (x > centres[-1]) | ~np.isfinite(x)] = np.nan
         contrib = self.total[vox]*s
         value = np.bincount(peak, weights=np.nan_to_num(contrib), minlength=k)
-        counted = np.bincount(peak, weights=self.total[vox], minlength=k)
+        summed = np.bincount(peak, weights=self.total[vox], minlength=k)
+        summed_var = np.bincount(peak, weights=self.total_var[vox],
+                                 minlength=k)
+        # effective counts of the footprint, (sum)^2 / variance
+        counted = summed**2/np.maximum(summed_var, 1e-300)
         bad = np.bincount(peak, weights=np.isnan(s).astype(float),
                           minlength=k) > 0
         value[bad] = np.nan
         # the error: Poisson of the footprint and of the spectrum bins
-        bin_counts = self.layer_counts.mean()/max(len(centres), 1)
+        bin_counts = self.layer_effective.mean()/max(len(centres), 1)
         rel = np.sqrt(1.0/np.maximum(counted, 1.0) + 1.0/max(bin_counts, 1.0))
         return value, rel
 
