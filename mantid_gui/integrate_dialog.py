@@ -6,7 +6,8 @@ peak_integration.py (the arithmetic, next to the reduction).
 What it does, in order:
   1. the instrument and the UB from the last Apply of the Index window (or
      the file's defaults when the peaks are not indexed);
-  2. the shape: sigma in angle and sigma_l(lambda) = c0 lambda^p in time,
+  2. the shape: sigma in angle and sigma_l(lambda, theta) = c0 lambda^p
+     (+) m cot theta in time across the ridge of the mosaic (tilt),
      measured on the strongest found peaks, and the size n_a x n_t sigmas
      where the strong peaks saturate (99 %) - or typed in;
   3. per bank and segment, one pass over its events: net = inside -
@@ -94,8 +95,9 @@ class IntegrateDialog(QtWidgets.QDialog):
             "a vanadium run with the same choppers.  It gives, per voxel, the "
             "incident spectrum x the efficiency x the solid angle; these "
             "belong to the voxel, not to 2θ (the bank turns about the "
-            "sample), so it applies at every bank angle.  The segment with "
-            "the same bank angle is used when there is one")
+            "sample), so it applies at every bank angle.  All its bank "
+            "angles are summed (more statistics), or only the segment with "
+            "the same bank angle (see the box below)")
         self.empty.setToolTip(
             "an empty-container run: subtracted from the sample in the same "
             "regions and from the vanadium (unless it is almost as strong as "
@@ -105,6 +107,18 @@ class IntegrateDialog(QtWidgets.QDialog):
         self.sub_vanadium = QtWidgets.QCheckBox(
             "subtract empty from the vanadium")
         self.sub_vanadium.setChecked(True)
+        self.v_all = QtWidgets.QCheckBox(
+            "vanadium: sum all its bank angles")
+        self.v_all.setChecked(True)
+        self.v_all.setToolTip(
+            "the efficiency, solid angle and spectrum of a voxel do not "
+            "depend on the bank angle, so every vanadium segment (each per "
+            "its own monitor) is summed: more statistics.  The log then "
+            "gives the ratio of the vanadium counts between the bank angles "
+            "per group of voxels: it should be 1; a departure means "
+            "something that depends on the angle (background, the vanadium's "
+            "own angular dependence).  Unticked: only the vanadium segment(s) "
+            "at the bank angle of each sample segment")
         self.lorentz = QtWidgets.QCheckBox("Lorentz sin²θ/λ⁴")
         self.lorentz.setChecked(True)
         self.scale_by = QtWidgets.QComboBox()
@@ -114,11 +128,12 @@ class IntegrateDialog(QtWidgets.QDialog):
                                  "no monitor), or the number of pulses")
         grid.addWidget(self.sub_sample, 2, 0, 1, 3)
         grid.addWidget(self.sub_vanadium, 3, 0, 1, 3)
-        grid.addWidget(self.lorentz, 4, 0, 1, 2)
+        grid.addWidget(self.v_all, 4, 0, 1, 3)
+        grid.addWidget(self.lorentz, 5, 0, 1, 2)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("scale by"))
         row.addWidget(self.scale_by)
-        grid.addLayout(row, 5, 0, 1, 3)
+        grid.addLayout(row, 6, 0, 1, 3)
         ll.addWidget(box)
 
         # ---- shape
@@ -136,12 +151,24 @@ class IntegrateDialog(QtWidgets.QDialog):
         self.power = QtWidgets.QLineEdit("0")
         self.n_a = QtWidgets.QLineEdit("3")
         self.n_t = QtWidgets.QLineEdit("3")
+        self.tilt = QtWidgets.QLineEdit("0")
+        self.mosaic = QtWidgets.QLineEdit("0")
+        self.mosaic.setToolTip(
+            "σ TOF(λ, θ)² = (c0 λ^p)² + (m cot θ)²: the wavelength spread of "
+            "the mosaic that the tilt does not take out (dt/t per unit "
+            "cot θ); 0 = σ TOF(λ) alone")
+        self.tilt.setToolTip(
+            "a mosaic spreads a peak into a ridge: ln t grows with 2θ as "
+            "tilt·cot θ/2 per radian (tilt 1 for a pure mosaic, less when "
+            "the size of the sample spreads the angle too).  The region "
+            "is taken across the ridge; 0 = axes angle and time")
         self.c0.setToolTip("σ in time, dt/t, at λ = 1 Å; σ_t(λ) = c0 λ^p")
         self.power.setToolTip("σ_t(λ) = c0 λ^p: the choppers let through the "
                               "same time at every λ, so p < 0")
         items = (("σ angle (°)", self.sigma_a), ("σ TOF at 1 Å", self.c0),
                  ("λ power p", self.power), ("n angle (σ)", self.n_a),
-                 ("n TOF (σ)", self.n_t))
+                 ("n TOF (σ)", self.n_t), ("tilt", self.tilt),
+                 ("σ TOF m (cot θ)", self.mosaic))
         for k, (name, edit) in enumerate(items):
             grid.addWidget(QtWidgets.QLabel(name), 1 + k // 2, (k % 2)*2)
             grid.addWidget(edit, 1 + k // 2, (k % 2)*2 + 1)
@@ -155,13 +182,13 @@ class IntegrateDialog(QtWidgets.QDialog):
             "(neighbouring reflections) are left out")
         self.collar = QtWidgets.QLineEdit("%g %g" % pin.COLLAR)
         self.collar.setToolTip("the background from n c1 to n c2 sigmas")
-        grid.addWidget(QtWidgets.QLabel("background"), 4, 0)
-        grid.addWidget(self.mode, 4, 1)
-        grid.addWidget(QtWidgets.QLabel("from … to (×n)"), 4, 2)
-        grid.addWidget(self.collar, 4, 3)
+        grid.addWidget(QtWidgets.QLabel("background"), 5, 0)
+        grid.addWidget(self.mode, 5, 1)
+        grid.addWidget(QtWidgets.QLabel("from … to (×n)"), 5, 2)
+        grid.addWidget(self.collar, 5, 3)
         measure = QtWidgets.QPushButton("Measure shape")
         measure.clicked.connect(self.measure)
-        grid.addWidget(measure, 5, 0, 1, 2)
+        grid.addWidget(measure, 6, 0, 1, 2)
         ll.addWidget(box)
 
         # ---- reflections
@@ -289,7 +316,8 @@ class IntegrateDialog(QtWidgets.QDialog):
         return pin.Shape(float(self.sigma_a.text()), float(self.c0.text()),
                          float(self.power.text()), float(self.n_a.text()),
                          float(self.n_t.text()), self.mode.currentText(),
-                         collar)
+                         collar, float(self.tilt.text() or 0),
+                         float(self.mosaic.text() or 0))
 
     def _show_shape(self, shape):
         self.sigma_a.setText("%.4f" % shape.sigma_a)
@@ -297,10 +325,13 @@ class IntegrateDialog(QtWidgets.QDialog):
         self.power.setText("%.3f" % shape.p)
         self.n_a.setText("%g" % shape.n_a)
         self.n_t.setText("%g" % shape.n_t)
+        self.tilt.setText("%.3f" % shape.tilt)
+        self.mosaic.setText("%.5f" % shape.m)
 
     # ---------------------------------------------------------- work --
-    def _with_lambda(self, rows, inst, model):
-        """gamma, nu, tof, lam of each row at the chosen centre."""
+    def _with_lambda(self, rows, inst, model, at_ub_ids=()):
+        """gamma, nu, tof, lam of each row at the chosen centre (at the UB
+        for the rows whose id() is in at_ub_ids)."""
         out = []
         found = [r for r in rows if not r.get("predicted")]
         if found:
@@ -311,7 +342,8 @@ class IntegrateDialog(QtWidgets.QDialog):
             for k, r in enumerate(found):
                 c = dict(r, lam=float(lam[k]))
                 ix = r.get("index")
-                if at_ub and ix and ix.get("hkl") is not None:
+                here = at_ub or (model is not None and id(r) in at_ub_ids)
+                if here and ix and ix.get("hkl") is not None:
                     assign = dict(hkl=np.array([ix["hkl"]]),
                                   m=np.array([ix["m"]]).reshape(1, -1),
                                   domain=np.array([max(ix["domain"], 1) - 1]))
@@ -360,13 +392,19 @@ class IntegrateDialog(QtWidgets.QDialog):
         live = self._live(set(segs))
         collar = [float(v) for v in self.collar.text().split()]
         shape, info = ni.measure_shape(self.tab.handle, groups, pin.Shape(),
-                                       live, self.mode.currentText(), collar)
+                                       live, self.mode.currentText(), collar,
+                                       inst)
         self.shape = shape
         self._show_shape(shape)
         self.say("shape from %d strong peaks, %.1f s: σ angle %.3f°, σ TOF "
-                 "%.4f λ^%.2f (dt/t), size %g × %g σ"
+                 "%.4f λ^%.2f ⊕ %.5f cot θ (dt/t), tilt %.3f (%d peaks), "
+                 "size %g × %g σ"
                  % (info["peaks"], time.time() - started, shape.sigma_a,
-                    shape.c0, shape.p, shape.n_a, shape.n_t))
+                    shape.c0, shape.p, shape.m, shape.tilt,
+                    info["tilt_peaks"], shape.n_a, shape.n_t))
+        if info.get("p_at_limit"):
+            self.say("  WARNING: the λ power of σ TOF is at a bound of the "
+                     "fit: σ TOF(λ) is not well measured")
         for axis, curve in zip(("angle", "TOF"), info["curves"]):
             self.say("  saturation along %-5s n %s: %s" % (
                 axis, " ".join("%g" % n for n in pin.N_GRID),
@@ -436,6 +474,7 @@ class IntegrateDialog(QtWidgets.QDialog):
         elif e_handle is not None and sub_sample:
             self.say("  empty subtracted from the peaks (no vanadium to "
                      "check it against)")
+        rows, twins, at_ub_ids = self._one_per_reflection(rows, model)
         groups = {}
         for index in rows:
             p = self.tab.peaks[index]
@@ -443,6 +482,10 @@ class IntegrateDialog(QtWidgets.QDialog):
         paths = {k[0] for k in groups}
         live = self._live(paths)
         seg_of = {p: geo.segments(self.tab.handle, p) for p in paths}
+        v_all = self.v_all.isChecked()
+        if v_handle is not None and v_all:
+            for path in sorted(paths):
+                self._vanadium_angles(v_handle, path, how)
         vcache = {}
         results = {}
         notes = []
@@ -450,14 +493,14 @@ class IntegrateDialog(QtWidgets.QDialog):
                                          key=lambda kv: str(kv[0])):
             seg = seg_of[path][s] if s is not None else None
             pairs = self._with_lambda([self.tab.peaks[i] for i in members],
-                                      inst, model)
+                                      inst, model, at_ub_ids)
             use = [(i, c) for i, (_, c) in zip(members, pairs)
                    if np.isfinite(c["lam"]) and c["lam"] > 0]
             if not use:
                 continue
             vanadium = None
             if v_handle is not None:
-                key = (path, None if seg is None else seg.get("a"))
+                key = (path, None if seg is None or v_all else seg.get("a"))
                 if key not in vcache:
                     xyz, _ = geo.bank_positions(self.tab.handle, path,
                                                 geo.pick_for(seg))
@@ -466,9 +509,12 @@ class IntegrateDialog(QtWidgets.QDialog):
                     vnotes = []
                     vcache[key] = ni.build_vanadium(
                         v_handle, e_handle if sub_vanadium else None, path,
-                        seg, inst, voxels, band, how, vnotes)
+                        None if v_all else seg, inst, voxels, band, how,
+                        vnotes)
                     for n in vnotes:
-                        self.say("  A %s: %s" % ("-" if key[1] is None else "%g" % key[1], n))
+                        self.say("  A %s: %s" % (
+                            "all" if v_all else "-" if key[1] is None
+                            else "%g" % key[1], n))
                 vanadium = vcache[key]
             out = ni.integrate(
                 self.tab.handle, path, seg, [c for _, c in use], shape, inst,
@@ -481,7 +527,65 @@ class IntegrateDialog(QtWidgets.QDialog):
                 time.time() - started))
         for n in sorted(set(notes)):
             self.say("  " + n)
+        for i, first in twins.items():
+            if first in results:
+                results[i] = dict(results[first], duplicate=True,
+                                  duplicate_of=first)
         self._finish(results)
+
+    def _one_per_reflection(self, rows, model):
+        """A reflection found as several peaks (pieces of one ridge, or both
+        sides of the end of the frame) is integrated once, centred where the
+        UB puts it, in the first row of the group; the others get a copy of
+        its result, flagged as duplicates (cut: not exported).  Returns the
+        rows to integrate, {other row: first row} and the ids of the rows to
+        centre at the UB."""
+        if model is None:
+            return rows, {}, set()
+        first_of = {}
+        twins = {}
+        keep = []
+        for i in rows:
+            p = self.tab.peaks[i]
+            ix = p.get("index") or {}
+            if ix.get("hkl") is None:
+                keep.append(i)
+                continue
+            key = (p["path"], p["segment"], tuple(ix["hkl"]),
+                   tuple(ix.get("m", ())), ix.get("domain"))
+            if key in first_of:
+                twins[i] = first_of[key]
+            else:
+                first_of[key] = i
+                keep.append(i)
+        groups = set(twins.values())
+        if twins:
+            self.say("  %d reflections found as more than one peak (%d "
+                     "peaks): each integrated once, at its UB position"
+                     % (len(groups), len(groups) + len(twins)))
+        return keep, twins, {id(self.tab.peaks[i]) for i in groups}
+
+    def _vanadium_angles(self, v_handle, path, how):
+        """The vanadium counts per scale at each bank angle against the
+        first, per group of 4096 voxels (nexus_integration.vanadium_check):
+        1 when the counts belong to the voxel alone."""
+        try:
+            path_v = ni.bank_path_in(v_handle, path)
+            check = ni.vanadium_check(v_handle, path_v, how) \
+                if path_v else None
+        except Exception as trouble:
+            self.say("  vanadium per bank angle: %s" % trouble)
+            return
+        if check is None:
+            self.say("  vanadium %s: one bank angle only"
+                     % path.split("/")[-1])
+            return
+        labels, ratio, spread = check
+        self.say("  vanadium %s, counts per scale against the first bank "
+                 "angle (median over voxel groups ± spread):"
+                 % path.split("/")[-1])
+        for lab, r, s in zip(labels, ratio, spread):
+            self.say("    %s: %.4f ± %.4f" % (lab, r, s))
 
     def _band_for(self, rows, inst):
         lam = np.array([r["lam"] for r in rows])
@@ -537,7 +641,8 @@ class IntegrateDialog(QtWidgets.QDialog):
             self.say("nothing integrated")
             return
         values = np.array([(r["I"], r["sigma"], r["i_norm"])
-                           for r in results.values()])
+                           for r in results.values()
+                           if not r.get("duplicate")])
         good = (values[:, 0] > 3*values[:, 1]) & np.isfinite(values[:, 2]) \
             & (values[:, 2] > 0)
         scale = float(np.median(values[good, 0])/np.median(values[good, 2])) \
@@ -546,7 +651,7 @@ class IntegrateDialog(QtWidgets.QDialog):
         for r in results.values():
             r["i_norm"] *= scale
             r["s_norm"] *= scale
-            r["cut"] = r["coverage"] < min_cover
+            r["cut"] = r["coverage"] < min_cover or bool(r.get("duplicate"))
         self.tab.set_integration(results)
         ratio = values[:, 0]/np.maximum(values[:, 1], 1e-12)
         over = sum(r["overlap"] for r in results.values())

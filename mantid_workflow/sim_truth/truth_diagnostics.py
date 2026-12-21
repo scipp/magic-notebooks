@@ -87,6 +87,11 @@ ap.add_argument("--cell", default="2.89060,9.80240,12.58040")
 ap.add_argument("--workflow", default=None, help="workflow per-run csv of this run")
 ap.add_argument("--epw", type=float, default=None, help="events per weight used by batch_convert")
 ap.add_argument("--max-rows", type=int, default=0)
+ap.add_argument("--axes", default="zxy",
+                help="lab axis (x, y, z: z beam, y up) along a, b, c at omega 0; "
+                     "zxy = a along the beam, c up (the Nov 2026 runs); xyz = "
+                     "c along the beam, b up (sample_hkl_beam 0,0,1, "
+                     "sample_hkl_vertical 0,1,0)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 stem = os.path.splitext(os.path.basename(a.mcstas))[0]
@@ -227,23 +232,25 @@ om = np.radians(omega)
 best = None
 rng = np.random.default_rng(0)
 sel = rng.choice(n, size=min(n, 300000), replace=False, p=p / W)
+AX = ["xyz".index(c_) for c_ in a.axes]       # lab column along a, b, c
 for sense in (+1, -1):
     co, so = np.cos(sense * om), np.sin(sense * om)
     Ry = np.array([[co, 0, so], [0, 1, 0], [-so, 0, co]])  # lab -> sample: undo omega
     Qs = Q[sel] @ Ry
     for sa in (+1, -1):
         for sb in (+1, -1):
-            h = sa * Qs[:, 2] * cell[0] / TWO_PI
-            k = sb * Qs[:, 0] * cell[1] / TWO_PI
-            l = Qs[:, 1] * cell[2] / TWO_PI
-            frac = np.sqrt((h - np.round(h)) ** 2 + (k - np.round(k)) ** 2 + (l - np.round(l)) ** 2)
-            score = np.mean(frac < 0.05)
-            if best is None or score > best[0]:
-                best = (score, sense, sa, sb, Ry)
-score, sense, sa, sb, Ry = best
-say(f"   orientation: omega sense {sense:+d}, a sign {sa:+d}, b sign {sb:+d}: {score*100:.1f} % of weight within 0.05 r.l.u. of a lattice point")
+            for sc in (+1, -1):
+                h = sa * Qs[:, AX[0]] * cell[0] / TWO_PI
+                k = sb * Qs[:, AX[1]] * cell[1] / TWO_PI
+                l = sc * Qs[:, AX[2]] * cell[2] / TWO_PI
+                frac = np.sqrt((h - np.round(h)) ** 2 + (k - np.round(k)) ** 2 + (l - np.round(l)) ** 2)
+                score = np.mean(frac < 0.05)
+                if best is None or score > best[0]:
+                    best = (score, sense, sa, sb, sc, Ry)
+score, sense, sa, sb, sc, Ry = best
+say(f"   orientation (axes {a.axes}): omega sense {sense:+d}, a sign {sa:+d}, b sign {sb:+d}, c sign {sc:+d}: {score*100:.1f} % of weight within 0.05 r.l.u. of a lattice point")
 Qs = Q @ Ry
-H = np.stack([sa * Qs[:, 2] * cell[0], sb * Qs[:, 0] * cell[1], Qs[:, 1] * cell[2]], axis=1) / TWO_PI
+H = np.stack([sa * Qs[:, AX[0]] * cell[0], sb * Qs[:, AX[1]] * cell[1], sc * Qs[:, AX[2]] * cell[2]], axis=1) / TWO_PI
 Hr = np.round(H).astype(int)
 dH = H - Hr
 G = TWO_PI * np.stack([Hr[:, 0] / cell[0], Hr[:, 1] / cell[1], Hr[:, 2] / cell[2]], axis=1)

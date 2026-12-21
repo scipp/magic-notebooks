@@ -322,3 +322,27 @@ def test_integrate_window(files):
     assert os.path.exists(str(folder / "out.int"))
     dlg.close()
     del app
+
+
+def test_vanadium_error_per_monitor():
+    """The relative error of the vanadium is that of its counts, also when
+    the counts were divided by a monitor (build_vanadium): before 20 Dec 2026
+    counts per monitor (<< 1) gave sqrt(2) for every peak."""
+    rng = np.random.default_rng(1)
+    counts = rng.poisson(400.0, 1000).astype(float)
+    layer = np.repeat(np.arange(4), 250)
+    edges = np.linspace(0.5, 2.5, 21)
+    hist = np.full((4, 20), 5000.0)
+    raw = pin.Vanadium(counts, hist, layer, edges)
+    scale = 1.44e9
+    scaled = pin.Vanadium(counts/scale, hist/scale, layer, edges,
+                          total_var=counts/scale**2,
+                          layer_var=hist/scale**2)
+    peak = np.repeat(np.arange(10), 5)
+    vox = rng.choice(1000, 50, replace=False)
+    lam = np.linspace(0.8, 2.0, 10)
+    v_raw, rel_raw = raw.expected(peak, vox, lam)
+    v_sc, rel_sc = scaled.expected(peak, vox, lam)
+    assert np.allclose(v_sc*scale, v_raw)
+    assert np.allclose(rel_sc, rel_raw)
+    assert (rel_raw < 0.03).all()       # 5 voxels x 400 counts

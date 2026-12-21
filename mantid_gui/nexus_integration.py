@@ -5,7 +5,8 @@ the arithmetic from peak_integration.py (next to the reduction).
     live_voxels        voxels that ever record anything
     segment_scale      monitor (or number of pulses) of a segment
     build_vanadium     T_v and s_layer(lambda) of vanadium - empty, per A
-    measure_shape      sigma_a, sigma_l(lambda) and n_a, n_t from strong peaks
+    measure_shape      sigma_a, sigma_l(lambda), the tilt and n_a, n_t from
+                       strong peaks
     predict            every reflection the UB puts on a bank in a segment
     integrate          net, sigma, normalised intensity of a list of peaks
 """
@@ -121,29 +122,45 @@ def build_vanadium(v_handle, e_handle, bank_path, seg, inst, voxels,
                          % (label, len(use)))
         total = np.zeros(n_vox)
         hist = np.zeros(n_layers*N_LAMBDA)
+        # CHANGED (20 Dec 2026): the variances too (sum of w^2 / scale^2);
+        # the counts are per scale, so they are no longer Poisson counts
+        t_var = np.zeros(n_vox)
+        h_var = np.zeros(n_layers*N_LAMBDA)
         for s in use:
             scale, what = segment_scale(handle, path, s, how)
             t_sum = np.zeros(n_vox)
             h_sum = np.zeros(n_layers*N_LAMBDA)
+            t_sq = np.zeros(n_vox)
+            h_sq = np.zeros(n_layers*N_LAMBDA)
             for vox, t, w in geo._events(handle, path, s):
                 t_sum += np.bincount(vox, weights=w, minlength=n_vox)
+                w2 = None if w is None else w*w
+                t_sq += np.bincount(vox, weights=w2, minlength=n_vox)
                 lam = _lambda(inst, t, voxels.l2[vox])
                 k = np.floor((lam - edges[0])/(edges[1] - edges[0])).astype(
                     int)
                 ok = (k >= 0) & (k < N_LAMBDA)
-                h_sum += np.bincount(voxels.layer[vox[ok]]*N_LAMBDA + k[ok],
+                cell = voxels.layer[vox[ok]]*N_LAMBDA + k[ok]
+                h_sum += np.bincount(cell,
                                      weights=None if w is None else w[ok],
                                      minlength=n_layers*N_LAMBDA)
+                h_sq += np.bincount(cell,
+                                    weights=None if w2 is None else w2[ok],
+                                    minlength=n_layers*N_LAMBDA)
             total += sign*t_sum/scale
             hist += sign*h_sum/scale
-        return total, hist, len(use)
+            t_var += t_sq/scale**2
+            h_var += h_sq/scale**2
+        return total, hist, len(use), t_var, h_var
 
-    total, hist, n_v = collect(v_handle, path_v, 1.0, "vanadium")
+    total, hist, n_v, t_var, h_var = collect(v_handle, path_v, 1.0,
+                                             "vanadium")
     notes.append("vanadium: %d segment(s) at this A" % n_v)
     if e_handle is not None:
         path_e = bank_path_in(e_handle, bank_path)
         if path_e is not None:
-            t_e, h_e, n_e = collect(e_handle, path_e, -1.0, "empty")
+            t_e, h_e, n_e, tv_e, hv_e = collect(e_handle, path_e, -1.0,
+                                                "empty")
             ratio = -t_e.sum()/max(total.sum(), 1e-300)
             if ratio > max_empty:
                 notes.append(
@@ -154,11 +171,13 @@ def build_vanadium(v_handle, e_handle, bank_path, seg, inst, voxels,
                     % (100*ratio))
             else:
                 total, hist = total + t_e, hist + h_e
+                t_var, h_var = t_var + tv_e, h_var + hv_e
                 notes.append("empty subtracted from the vanadium (%d "
                              "segment(s), %.0f %% of its counts)"
                              % (n_e, 100*ratio))
     return pin.Vanadium(total, hist.reshape(n_layers, N_LAMBDA),
-                        voxels.layer, edges)
+                        voxels.layer, edges, total_var=t_var,
+                        layer_var=h_var.reshape(n_layers, N_LAMBDA))
 
 
 def empty_ratio(v_handle, e_handle, bank_path, how="monitor"):
@@ -200,42 +219,61 @@ def vanadium_check(v_handle, bank_path, how="monitor"):
 
 
 # ------------------------------------------------------------- shape --
-def _regions(handle, bank_path, seg, rows, shape, live):
+def _regions(handle, bank_path, seg, rows, shape, live, inst=None):
     xyz, _ = geo.bank_positions(handle, bank_path, geo.pick_for(seg))
     voxels = pin.Voxels(xyz, live)
     centres = pin.direction([r["gamma"] for r in rows],
                             [r["nu"] for r in rows])
+    beam = (0.0, 0.0, 1.0) if inst is None else inst.beam
+    unwrap = 0.0 if inst is None else inst.unwrap
     regions = pin.Regions(voxels, centres, [r["tof"] for r in rows],
-                          [r["lam"] for r in rows], shape, len(xyz))
+                          [r["lam"] for r in rows], shape, len(xyz),
+                          beam, unwrap)
     return voxels, regions
 
 
 def measure_shape(handle, groups, start, live_of, mode="collar",
-                  collar=pin.COLLAR):
+                  collar=pin.COLLAR, inst=None, rounds=3, tilt=True,
+                  mosaic=True):
     """The shape from strong peaks.  groups: {(bank_path, seg index):
-    (seg, rows)}, rows with gamma, nu, tof, lam.  Two rounds of second
-    moments, then the saturation of n_a and n_t.  Returns (shape, info)."""
+    (seg, rows)}, rows with gamma, nu, tof, lam.  Rounds of second moments
+    (widths, and the tilt of the ridge in angle and time unless tilt=False,
+    the cot theta term of sigma_l unless mosaic=False),
+    then the saturation of n_a and n_t.  Returns (shape, info); info: peaks,
+    tilt_peaks, p_at_limit (the lambda power of sigma_l stuck at a bound of
+    fit_shape), curves."""
     shape = start.copy()
     shape.mode, shape.collar = mode, tuple(collar)
-    info = {}
-    for round_ in range(2):
+    info = {"tilt_peaks": 0}
+    for round_ in range(rounds):
         lam_all, sa_all, sl_all = [], [], []
-        tables = []
+        tables, moms, hcs, tths = [], [], [], []
         for (path, _), (seg, rows) in groups.items():
             voxels, regions = _regions(handle, path, seg, rows, shape,
-                                       live_of[path])
-            counts, squares = regions.accumulate(geo._events(handle, path,
-                                                             seg))
+                                       live_of[path], inst)
+            counts, squares, mom = regions.accumulate(
+                geo._events(handle, path, seg), moments=True)
             sa, sl = pin.widths(counts, regions.voxel_table, regions.sa,
                                 regions.sl)
             lam_all.append(regions.lam)
             sa_all.append(sa)
             sl_all.append(sl)
             tables.append((counts, squares, regions.voxel_table))
+            moms.append(mom)
+            hcs.append(regions.half_cot)
+            tths.append(regions.tth)
         lam = np.concatenate(lam_all)
+        tilt_now = shape.tilt
         shape, used = pin.fit_shape(lam, np.concatenate(sa_all),
-                                    np.concatenate(sl_all), shape)
+                                    np.concatenate(sl_all), shape,
+                                    np.concatenate(tths) if mosaic else None)
         info["peaks"] = used
+        if tilt:
+            change, n_tilt = pin.tilt_change(np.concatenate(moms),
+                                             np.concatenate(hcs))
+            shape.tilt = float(np.clip(tilt_now + change, *pin.TILT_RANGE))
+            info["tilt_peaks"] = n_tilt
+    info["p_at_limit"] = shape.p <= -3.0 + 1e-9 or shape.p >= 1.0 - 1e-9
     counts = np.concatenate([t[0] for t in tables])
     squares = np.concatenate([t[1] for t in tables])
     vt = np.concatenate([t[2] for t in tables])
@@ -317,7 +355,8 @@ def integrate(handle, bank_path, seg, rows, shape, inst, live,
     dict per row: I, sigma, i_norm, s_norm (before the common scale),
     coverage, overlap, two_theta, lam, scale."""
     notes = notes if notes is not None else []
-    voxels, regions = _regions(handle, bank_path, seg, rows, shape, live)
+    voxels, regions = _regions(handle, bank_path, seg, rows, shape, live,
+                               inst)
     counts, squares = regions.accumulate(geo._events(handle, bank_path, seg))
     res = pin.net(counts, squares, regions.voxel_table, shape.n_a,
                   shape.n_t, shape.mode, shape.collar)
@@ -349,7 +388,8 @@ def integrate(handle, bank_path, seg, rows, shape, inst, live,
                                            lam)
         norm = v_value
     cover = pin.coverage(res["footprint"], shape, voxels.density)
-    over = pin.overlaps(regions.centres, regions.tof, shape, lam)
+    over = pin.overlaps(regions.centres, regions.tof, shape, lam, inst.beam,
+                        inst.unwrap)
     out = []
     for k in range(len(rows)):
         sig = float(np.sqrt(max(var[k], 0.0)))

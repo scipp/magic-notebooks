@@ -25,6 +25,33 @@ grid), which is how the size is chosen (saturation) without reading the
 events again.  Net = S_in - w S_bg, w = (voxels x time) inside / in the
 background; var = sum w^2 of the events (weighted events) or the counts.
 
+The tilt of a peak
+------------------
+A mosaic block turned by delta in the scattering plane reflects a wavelength
+longer by cot(theta) delta and sends it 2 delta further in 2theta: on the
+detector a peak is a ridge, ln t growing with 2theta as cot(theta)/2 per
+radian (beam divergence does the same).  At low angles (cot(theta)/2 ~ 3 at
+2theta 20 deg) the ridge leaves an ellipsoid whose axes are angle and time.
+So l is taken across the ridge,
+
+    l = ln(t/t_c) - tilt cot(theta_c)/2 (2theta_v - 2theta_c),
+
+2theta_v of the voxel, theta_c of the peak; tilt (1 for a pure mosaic, less
+when the size of the sample spreads the angle as well) is measured on the
+strong peaks with the widths (Shape.tilt, 0 = no shear).  The shear takes
+out only the part of the mosaic's wavelength spread that the angle tells:
+when the size of the sample spreads the angle more than the mosaic does
+(2 delta), most of it stays, and a low-angle peak is longer in time, so
+
+    sigma_l(lambda, theta)^2 = (c0 lambda^p)^2 + (m cot theta)^2
+
+(m in dt/t per unit cot theta; m = 0: sigma_l(lambda) alone).
+
+Times of flight are unwrapped before ln t: a raw time below `unwrap` is one
+frame (71.43 ms) later, so a peak beyond the end of the frame (its raw time
+a few ms) has the width in time of its real flight time, and a peak at the
+end of the frame meets its own events that wrapped to the start.
+
 Voxels that never record anything (on MAGiC an event at the face shared by
 two voxels is given to one of them, so half of the voxels of bank A stay
 empty) are left out of every volume: only `live` voxels count.
@@ -60,6 +87,24 @@ SATURATION = 0.99           # the smallest n holding this much of the plateau
 MIN_COVERAGE = 0.6          # as magic_workflow.py's MIN_COVERAGE
 SIGMA_START = (0.15, 0.006)     # deg, dt/t: the first guess of the shape
 MODES = ("collar", "sidebands", "both")
+TILT_RANGE = (0.0, 2.0)     # the measured tilt is kept within
+MOMENT_A = 3.0              # the tilt from the events within this many
+MOMENT_L = 8.0              # sigmas in angle and in time (beyond: background)
+
+
+def unwrap_time(t, unwrap):
+    """Raw TOF (us) -> TOF within one frame: + one frame below unwrap."""
+    t = np.asarray(t, dtype=float)
+    if unwrap and unwrap > 0:
+        return np.where(t < unwrap, t + li.FRAME_US, t)
+    return t
+
+
+def half_cot(two_theta_deg):
+    """cot(theta)/2: d ln t / d 2theta (per radian) of a mosaic ridge."""
+    theta = np.radians(np.clip(np.asarray(two_theta_deg, dtype=float),
+                               1.0, 179.0))/2.0
+    return 0.5/np.tan(theta)
 
 
 def unit(v):
@@ -75,8 +120,10 @@ def direction(gamma, nu):
 
 # ----------------------------------------------------------------- shape --
 class Shape:
-    """sigma_a (deg) and sigma_l(lambda) = c0 lambda^p (dt/t; c0 at 1 A),
-    the ellipsoid n_a x n_t sigmas and the background.
+    """sigma_a (deg) and sigma_l(lambda, theta) = sqrt((c0 lambda^p)^2 +
+    (m cot theta)^2) (dt/t; c0 at 1 A; m: the mosaic, see the module), the
+    tilt of the ridge (l across it), the ellipsoid n_a x n_t sigmas and the
+    background.
 
     The relative width in time is not constant: what the choppers let
     through lasts about the same time at every wavelength, so dt/t grows
@@ -84,16 +131,23 @@ class Shape:
     0.8 A, about lambda^-1.5)."""
 
     def __init__(self, sigma_a=SIGMA_START[0], c0=SIGMA_START[1], p=0.0,
-                 n_a=3.0, n_t=3.0, mode="collar", collar=COLLAR):
+                 n_a=3.0, n_t=3.0, mode="collar", collar=COLLAR, tilt=0.0,
+                 m=0.0):
         self.sigma_a = float(sigma_a)
+        self.tilt = float(tilt)
+        self.m = float(m)
         self.c0, self.p = float(c0), float(p)
         self.n_a, self.n_t = float(n_a), float(n_t)
         self.mode = mode
         self.collar = tuple(collar)
 
-    def sigma_l(self, lam):
+    def sigma_l(self, lam, two_theta_deg=None):
         lam = np.maximum(np.asarray(lam, dtype=float), 1e-6)
-        return self.c0*lam**self.p
+        base = self.c0*lam**self.p
+        if two_theta_deg is None or self.m <= 0:
+            return base
+        cot = 2.0*half_cot(two_theta_deg)
+        return np.sqrt(base*base + (self.m*cot)**2)
 
     def outer_angle(self):
         """deg: how far from a peak its events are read."""
@@ -103,7 +157,7 @@ class Shape:
     def as_dict(self):
         return dict(sigma_a=self.sigma_a, c0=self.c0, p=self.p,
                     n_a=self.n_a, n_t=self.n_t, mode=self.mode,
-                    collar=list(self.collar))
+                    collar=list(self.collar), tilt=self.tilt, m=self.m)
 
     def copy(self):
         return Shape(**self.as_dict())
@@ -165,14 +219,22 @@ class Voxels:
 # ---------------------------------------------------------------- tables --
 class Regions:
     """The neighbourhood of every peak of one (bank, segment): its voxels
-    (alpha), its time centre and its shape in sigmas."""
+    (alpha), its time centre and its shape in sigmas.  beam: the incident
+    direction (for 2theta, the tilt); unwrap: raw TOF (us) below which a time
+    is one frame later (0: none)."""
 
-    def __init__(self, voxels, centres, tof, lam, shape, n_voxels):
+    def __init__(self, voxels, centres, tof, lam, shape, n_voxels,
+                 beam=(0.0, 0.0, 1.0), unwrap=0.0):
         self.centres = unit(centres)
         self.tof = np.asarray(tof, dtype=float)
+        self.unwrap = float(unwrap or 0.0)
+        self.tof_u = unwrap_time(self.tof, self.unwrap)
         self.lam = np.asarray(lam, dtype=float)
+        self.beam = unit(np.asarray(beam, dtype=float))
+        self.tth = two_theta(self.centres, self.beam)
+        self.half_cot = half_cot(self.tth)
         self.sa = np.full(len(self.tof), shape.sigma_a)
-        self.sl = shape.sigma_l(self.lam)
+        self.sl = shape.sigma_l(self.lam, self.tth)
         radius = np.minimum(self.sa*U_MAX, 30.0)
         self.peak, self.vox, alpha = voxels.near(self.centres, radius)
         self.ua = alpha/self.sa[self.peak]
@@ -182,6 +244,11 @@ class Regions:
         order = np.argsort(self.vox, kind="stable")
         self.peak, self.vox, self.ua = self.peak[order], self.vox[order], \
             self.ua[order]
+        # 2theta of the voxel - 2theta of the peak (rad) and the shift of
+        # ln t along the ridge
+        tth_v = two_theta(voxels.xyz[self.vox], self.beam)
+        self.dtt = np.radians(tth_v - self.tth[self.peak])
+        self.shift = shape.tilt*self.half_cot[self.peak]*self.dtt
         self.count = np.bincount(self.vox, minlength=n_voxels)
         self.start = np.concatenate([[0], np.cumsum(self.count)[:-1]])
         self.n_a = int(round(U_MAX/U_STEP))
@@ -192,14 +259,19 @@ class Regions:
             self.peak*self.n_a + ia, minlength=len(self.tof)*self.n_a
         ).reshape(len(self.tof), self.n_a).astype(float)
 
-    def accumulate(self, events):
+    def accumulate(self, events, moments=False):
         """Bin events (iterable of (voxel, t us, weight or None) blocks) in
-        (u_a, u_l) per peak.  Returns counts and sum of w^2 (k, n_a, n_l)."""
+        (u_a, u_l) per peak.  Returns counts and sum of w^2 (k, n_a, n_l);
+        moments=True: also the sums (k, 2, 5) of w, w x, w y, w x^2, w x y
+        (x = 2theta offset in rad, y = l) of the events within MOMENT_A in
+        angle, [0] within MOMENT_L in time, [1] beyond it (background), for
+        the tilt (tilt_change)."""
         k = len(self.tof)
         size = k*self.n_a*self.n_l
         counts = np.zeros(size)
         squares = np.zeros(size)
-        log_tof = np.log(self.tof)
+        mom = np.zeros((k, 2, 5))
+        log_tof = np.log(self.tof_u)
         for vox, t, w in events:
             n = self.count[vox]
             use = n > 0
@@ -213,12 +285,24 @@ class Regions:
             offset = np.arange(len(event)) - np.repeat(np.cumsum(n) - n, n)
             pair = first + offset
             peak = self.peak[pair]
-            ul = (np.log(t[event]) - log_tof[peak])/self.sl[peak]
+            y = np.log(unwrap_time(t[event], self.unwrap)) - log_tof[peak] \
+                - self.shift[pair]
+            ul = y/self.sl[peak]
             inside = np.abs(ul) < U_MAX
             if not inside.any():
                 continue
-            pair, peak, ul, event = pair[inside], peak[inside], ul[inside], \
-                event[inside]
+            pair, peak, ul, event, y = pair[inside], peak[inside], \
+                ul[inside], event[inside], y[inside]
+            if moments:
+                near = self.ua[pair] <= MOMENT_A
+                x = self.dtt[pair][near]
+                ww = np.ones(near.sum()) if w is None else w[event][near]
+                band = (np.abs(ul[near]) > MOMENT_L).astype(int)
+                at = peak[near]*2 + band
+                yy = y[near]
+                for c, v in enumerate((ww, ww*x, ww*yy, ww*x*x, ww*x*yy)):
+                    mom.reshape(-1, 5)[:, c] += np.bincount(
+                        at, weights=v, minlength=2*k)
             il = np.minimum(((ul + U_MAX)/U_STEP).astype(int), self.n_l - 1)
             flat = (peak*self.n_a + self.ia[pair])*self.n_l + il
             if w is None:
@@ -230,7 +314,34 @@ class Regions:
                 counts += np.bincount(flat, weights=ww, minlength=size)
                 squares += np.bincount(flat, weights=ww*ww, minlength=size)
         shape = (k, self.n_a, self.n_l)
+        if moments:
+            return counts.reshape(shape), squares.reshape(shape), mom
         return counts.reshape(shape), squares.reshape(shape)
+
+
+def tilt_change(mom, half_cot_p):
+    """The change of Shape.tilt that the moments of strong peaks ask for:
+    per peak the slope of l on the 2theta offset, background (the events
+    beyond MOMENT_L in time, same voxels) subtracted, over cot(theta)/2; the
+    median weighted by the leverage (cot(theta)/2)^2 var(x).  Returns
+    (change, number of peaks used); (0, 0) when nothing tells."""
+    side = MOMENT_L/(U_MAX - MOMENT_L)       # time lengths: inside / beyond
+    s = mom[:, 0] - side*mom[:, 1]
+    sw, sx, sy, sxx, sxy = s.T
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mx, my = sx/sw, sy/sw
+        vx = sxx/sw - mx*mx
+        b = (sxy/sw - mx*my)/vx
+        kappa = b/half_cot_p
+        lev = half_cot_p**2*vx
+    ok = (sw > 0) & (vx > 0) & np.isfinite(kappa) & np.isfinite(lev)
+    if ok.sum() < 3:
+        return 0.0, int(ok.sum())
+    kappa, lev = kappa[ok], lev[ok]
+    order = np.argsort(kappa)
+    cum = np.cumsum(lev[order])
+    return float(kappa[order][np.searchsorted(cum, 0.5*cum[-1])]), \
+        int(ok.sum())
 
 
 def _centres():
@@ -348,16 +459,24 @@ def widths(counts, voxel_table, sigma_a, sigma_l):
     return out_a, out_l
 
 
-def fit_shape(lam, sig_a, sig_l, start):
+def fit_shape(lam, sig_a, sig_l, start, two_theta_deg=None):
     """A Shape from the widths of the strong peaks: sigma_a = median,
     ln sigma_l = ln c0 + p ln lambda fitted (p kept within -3 .. 1, and 0
-    when the peaks span too little lambda to tell)."""
+    when the peaks span too little lambda to tell); with two_theta_deg also
+    the mosaic term m of sigma_l (robust least squares on ln sigma_l), when
+    the peaks span enough cot theta."""
     shape = start.copy()
     lam = np.asarray(lam, dtype=float)
     ok = np.isfinite(sig_a) & np.isfinite(sig_l) & (sig_a > 0) & \
         (sig_l > 0) & (lam > 0)
     if ok.sum() < 3:
         return shape, int(ok.sum())
+    if two_theta_deg is not None:
+        cot = 2.0*half_cot(np.asarray(two_theta_deg, dtype=float)[ok])
+        if ok.sum() >= 12 and np.ptp(np.log(cot)) > 0.5:
+            return _fit_with_mosaic(lam[ok], sig_a[ok], sig_l[ok], cot,
+                                    shape), int(ok.sum())
+    shape.m = 0.0
     shape.sigma_a = float(np.median(sig_a[ok]))
     x, y = np.log(lam[ok]), np.log(sig_l[ok])
     if np.ptp(x) > 0.2 and ok.sum() >= 8:
@@ -373,6 +492,21 @@ def fit_shape(lam, sig_a, sig_l, start):
     return shape, int(ok.sum())
 
 
+def _fit_with_mosaic(lam, sig_a, sig_l, cot, shape):
+    from scipy import optimize
+    shape.sigma_a = float(np.median(sig_a))
+    x, y = np.log(lam), np.log(sig_l)
+
+    def resid(v):
+        c0, p, m = v
+        return 0.5*np.log((c0*lam**p)**2 + (m*cot)**2) - y
+    start = (float(np.exp(np.median(y))), 0.0, 0.0005)
+    fit = optimize.least_squares(resid, start, loss="soft_l1", f_scale=0.1,
+                                 bounds=([1e-5, -3.0, 0.0], [1.0, 1.0, 0.05]))
+    shape.c0, shape.p, shape.m = (float(v) for v in fit.x)
+    return shape
+
+
 def coverage(footprint, shape, density):
     """Share of the angular footprint of a peak that the bank covers."""
     expected = density*np.pi*(shape.n_a*shape.sigma_a)**2
@@ -384,8 +518,16 @@ class Vanadium:
     """T_v (counts per voxel, all lambda) and s_layer(lambda) (per A, per
     unit T of the layer), from a vanadium (minus empty) per bank angle."""
 
-    def __init__(self, total, layer_hist, layer, lam_edges, smooth=1):
+    def __init__(self, total, layer_hist, layer, lam_edges, smooth=1,
+                 total_var=None, layer_var=None):
+        """total_var, layer_var: the variances of total and layer_hist.
+        Without them total and layer_hist are taken as raw counts (variance
+        = value).  CHANGED (20 Dec 2026): they are needed as soon as the
+        vanadium is divided by its monitor (build_vanadium): the Poisson
+        error of counts per monitor (~1e-3 each) came out as sqrt(2)."""
         self.total = np.clip(np.asarray(total, dtype=float), 0, None)
+        self.total_var = self.total if total_var is None else np.clip(
+            np.asarray(total_var, dtype=float), 0, None)
         self.layer = np.asarray(layer)
         self.lam_edges = np.asarray(lam_edges, dtype=float)
         hist = np.clip(np.asarray(layer_hist, dtype=float), 0, None)
@@ -400,6 +542,11 @@ class Vanadium:
         self.spectrum = hist/np.maximum(per_layer[:, None], 1e-12) / \
             width[None, :]
         self.layer_counts = hist.sum(axis=1)
+        # effective counts of a layer: (sum)^2 / variance (= the counts when
+        # these are raw counts)
+        var = self.layer_counts if layer_var is None else np.clip(
+            np.asarray(layer_var, dtype=float), 0, None).sum(axis=1)
+        self.layer_effective = self.layer_counts**2/np.maximum(var, 1e-300)
 
     def expected(self, peak, vox, lam):
         """V (vanadium counts per A) of each peak's footprint (pairs peak
@@ -415,12 +562,16 @@ class Vanadium:
         s[(x < centres[0]) | (x > centres[-1]) | ~np.isfinite(x)] = np.nan
         contrib = self.total[vox]*s
         value = np.bincount(peak, weights=np.nan_to_num(contrib), minlength=k)
-        counted = np.bincount(peak, weights=self.total[vox], minlength=k)
+        summed = np.bincount(peak, weights=self.total[vox], minlength=k)
+        summed_var = np.bincount(peak, weights=self.total_var[vox],
+                                 minlength=k)
+        # effective counts of the footprint, (sum)^2 / variance
+        counted = summed**2/np.maximum(summed_var, 1e-300)
         bad = np.bincount(peak, weights=np.isnan(s).astype(float),
                           minlength=k) > 0
         value[bad] = np.nan
         # the error: Poisson of the footprint and of the spectrum bins
-        bin_counts = self.layer_counts.mean()/max(len(centres), 1)
+        bin_counts = self.layer_effective.mean()/max(len(centres), 1)
         rel = np.sqrt(1.0/np.maximum(counted, 1.0) + 1.0/max(bin_counts, 1.0))
         return value, rel
 
@@ -488,10 +639,11 @@ def flight_tof(inst, lam, l2):
                                       li.CONVERT)/li.CONVERT
 
 
-def overlaps(centres, tof, shape, lam):
+def overlaps(centres, tof, shape, lam, beam=(0.0, 0.0, 1.0), unwrap=0.0):
     """True where the ellipsoid of another peak (same bank and segment)
     meets this one's: (d_alpha/(2 n_a sigma_a))^2 +
-    (d_l/(n_t (sigma_l,i + sigma_l,j)))^2 < 1."""
+    (d_l/(n_t (sigma_l,i + sigma_l,j)))^2 < 1, d_l across the ridge (tilt)
+    and between unwrapped times."""
     k = len(tof)
     out = np.zeros(k, dtype=bool)
     if k < 2:
@@ -499,14 +651,18 @@ def overlaps(centres, tof, shape, lam):
     dirs = unit(centres)
     tree = spatial.cKDTree(dirs)
     reach = 2*shape.n_a*shape.sigma_a
-    sl = shape.sigma_l(lam)
+    tth = two_theta(dirs, beam)
+    sl = shape.sigma_l(lam, tth)
     pairs = tree.query_pairs(2*np.sin(np.radians(reach)/2), output_type="ndarray")
     if not len(pairs):
         return out
     i, j = pairs[:, 0], pairs[:, 1]
     angle = np.degrees(np.arccos(np.clip((dirs[i]*dirs[j]).sum(axis=1), -1,
                                          1)))
-    dl = np.abs(np.log(np.asarray(tof)[i]/np.asarray(tof)[j]))
+    t = unwrap_time(tof, unwrap)
+    hc = 0.5*(half_cot(tth[i]) + half_cot(tth[j]))
+    dl = np.abs(np.log(t[i]/t[j])
+                - shape.tilt*hc*np.radians(tth[i] - tth[j]))
     hit = (angle/reach)**2 + (dl/(shape.n_t*(sl[i] + sl[j])))**2 < 1.0
     out[i[hit]] = True
     out[j[hit]] = True
