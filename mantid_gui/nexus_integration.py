@@ -5,7 +5,8 @@ the arithmetic from peak_integration.py (next to the reduction).
     live_voxels        voxels that ever record anything
     segment_scale      monitor (or number of pulses) of a segment
     build_vanadium     T_v and s_layer(lambda) of vanadium - empty, per A
-    measure_shape      sigma_a, sigma_l(lambda) and n_a, n_t from strong peaks
+    measure_shape      sigma_a, sigma_l(lambda), the tilt and n_a, n_t from
+                       strong peaks
     predict            every reflection the UB puts on a bank in a segment
     integrate          net, sigma, normalised intensity of a list of peaks
 """
@@ -218,42 +219,61 @@ def vanadium_check(v_handle, bank_path, how="monitor"):
 
 
 # ------------------------------------------------------------- shape --
-def _regions(handle, bank_path, seg, rows, shape, live):
+def _regions(handle, bank_path, seg, rows, shape, live, inst=None):
     xyz, _ = geo.bank_positions(handle, bank_path, geo.pick_for(seg))
     voxels = pin.Voxels(xyz, live)
     centres = pin.direction([r["gamma"] for r in rows],
                             [r["nu"] for r in rows])
+    beam = (0.0, 0.0, 1.0) if inst is None else inst.beam
+    unwrap = 0.0 if inst is None else inst.unwrap
     regions = pin.Regions(voxels, centres, [r["tof"] for r in rows],
-                          [r["lam"] for r in rows], shape, len(xyz))
+                          [r["lam"] for r in rows], shape, len(xyz),
+                          beam, unwrap)
     return voxels, regions
 
 
 def measure_shape(handle, groups, start, live_of, mode="collar",
-                  collar=pin.COLLAR):
+                  collar=pin.COLLAR, inst=None, rounds=3, tilt=True,
+                  mosaic=True):
     """The shape from strong peaks.  groups: {(bank_path, seg index):
-    (seg, rows)}, rows with gamma, nu, tof, lam.  Two rounds of second
-    moments, then the saturation of n_a and n_t.  Returns (shape, info)."""
+    (seg, rows)}, rows with gamma, nu, tof, lam.  Rounds of second moments
+    (widths, and the tilt of the ridge in angle and time unless tilt=False,
+    the cot theta term of sigma_l unless mosaic=False),
+    then the saturation of n_a and n_t.  Returns (shape, info); info: peaks,
+    tilt_peaks, p_at_limit (the lambda power of sigma_l stuck at a bound of
+    fit_shape), curves."""
     shape = start.copy()
     shape.mode, shape.collar = mode, tuple(collar)
-    info = {}
-    for round_ in range(2):
+    info = {"tilt_peaks": 0}
+    for round_ in range(rounds):
         lam_all, sa_all, sl_all = [], [], []
-        tables = []
+        tables, moms, hcs, tths = [], [], [], []
         for (path, _), (seg, rows) in groups.items():
             voxels, regions = _regions(handle, path, seg, rows, shape,
-                                       live_of[path])
-            counts, squares = regions.accumulate(geo._events(handle, path,
-                                                             seg))
+                                       live_of[path], inst)
+            counts, squares, mom = regions.accumulate(
+                geo._events(handle, path, seg), moments=True)
             sa, sl = pin.widths(counts, regions.voxel_table, regions.sa,
                                 regions.sl)
             lam_all.append(regions.lam)
             sa_all.append(sa)
             sl_all.append(sl)
             tables.append((counts, squares, regions.voxel_table))
+            moms.append(mom)
+            hcs.append(regions.half_cot)
+            tths.append(regions.tth)
         lam = np.concatenate(lam_all)
+        tilt_now = shape.tilt
         shape, used = pin.fit_shape(lam, np.concatenate(sa_all),
-                                    np.concatenate(sl_all), shape)
+                                    np.concatenate(sl_all), shape,
+                                    np.concatenate(tths) if mosaic else None)
         info["peaks"] = used
+        if tilt:
+            change, n_tilt = pin.tilt_change(np.concatenate(moms),
+                                             np.concatenate(hcs))
+            shape.tilt = float(np.clip(tilt_now + change, *pin.TILT_RANGE))
+            info["tilt_peaks"] = n_tilt
+    info["p_at_limit"] = shape.p <= -3.0 + 1e-9 or shape.p >= 1.0 - 1e-9
     counts = np.concatenate([t[0] for t in tables])
     squares = np.concatenate([t[1] for t in tables])
     vt = np.concatenate([t[2] for t in tables])
@@ -335,7 +355,8 @@ def integrate(handle, bank_path, seg, rows, shape, inst, live,
     dict per row: I, sigma, i_norm, s_norm (before the common scale),
     coverage, overlap, two_theta, lam, scale."""
     notes = notes if notes is not None else []
-    voxels, regions = _regions(handle, bank_path, seg, rows, shape, live)
+    voxels, regions = _regions(handle, bank_path, seg, rows, shape, live,
+                               inst)
     counts, squares = regions.accumulate(geo._events(handle, bank_path, seg))
     res = pin.net(counts, squares, regions.voxel_table, shape.n_a,
                   shape.n_t, shape.mode, shape.collar)
@@ -367,7 +388,8 @@ def integrate(handle, bank_path, seg, rows, shape, inst, live,
                                            lam)
         norm = v_value
     cover = pin.coverage(res["footprint"], shape, voxels.density)
-    over = pin.overlaps(regions.centres, regions.tof, shape, lam)
+    over = pin.overlaps(regions.centres, regions.tof, shape, lam, inst.beam,
+                        inst.unwrap)
     out = []
     for k in range(len(rows)):
         sig = float(np.sqrt(max(var[k], 0.0)))
