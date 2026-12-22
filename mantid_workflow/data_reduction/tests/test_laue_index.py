@@ -130,6 +130,31 @@ def test_possible_cells(cell, centring, system):
     assert np.allclose(sorted(best["cell"][:3]), sorted(cell[:3]), rtol=2e-3)
 
 
+def test_fft_with_the_strongest_peaks_despite_junk():
+    """Weak found peaks that are no reflection (as half of the peaks of a
+    simulated Fe4O5 run with the Union detector): the FFT on the strongest
+    ones still finds the C-centred cell; the UB then indexes every real
+    peak and leaves the junk."""
+    cell = [2.89, 9.80, 12.58, 90, 90, 90]
+    peaks, model, inst, _, _ = make(np.array(cell, float), "C", n_max=300)
+    q, _ = li.observed_q(peaks, inst)
+    rng = np.random.default_rng(7)
+    n_junk = 450
+    d = rng.normal(size=(n_junk, 3))
+    d /= np.linalg.norm(d, axis=1)[:, None]
+    junk = d*rng.uniform(np.linalg.norm(q, axis=1).min(),
+                         np.linalg.norm(q, axis=1).max(), n_junk)[:, None]
+    q_all = np.vstack([q, junk])
+    net = np.r_[rng.uniform(200, 5000, len(q)), rng.uniform(20, 80, n_junk)]
+    ub, info = li.find_ub_fft(q_all, d_max=20, strength=net, n_strongest=200)
+    assert info["peaks"] == 200
+    best = li.possible_cells(ub)[0]
+    assert (best["system"], best["centring"]) == ("orthorhombic", "C")
+    assert np.allclose(sorted(best["cell"][:3]), sorted(cell[:3]), rtol=2e-3)
+    found = li.index(q_all, li.Model.from_ub(best["ub"], centring="C"))
+    assert (found["domain"][:len(q)] >= 0).all()
+
+
 def test_possible_cells_of_triclinic_is_only_triclinic():
     peaks, *_ = make(np.array([5.1, 6.3, 7.7, 82, 77, 69.0]), n_max=300)
     q, _ = li.observed_q(peaks, li.Instrument(159.4, 2000.0, -260.0))

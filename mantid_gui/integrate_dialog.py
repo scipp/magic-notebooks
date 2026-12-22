@@ -305,6 +305,7 @@ class IntegrateDialog(QtWidgets.QDialog):
         import index_dialog
         d = index_dialog.instrument_defaults(self.tab.handle, self.tab.path)
         return li.Instrument(d["l1"], d["t0"], d["t0_slope"],
+                             unwrap=d.get("unwrap", 0.0),
                              lam_range=(0.3, 20.0))
 
     def model(self):

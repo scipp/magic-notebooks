@@ -679,13 +679,31 @@ def _refine_vector(q, t, tol, rounds=4):
     return t, np.abs(h - np.rint(h)) <= tol
 
 
+FFT_STRONGEST = 200             # GetUB without a cell: peaks searched
+
+
 def find_ub_fft(q, d_min=2.5, d_max=30.0, tol=TOL, step_deg=1.2,
-                n_vectors=30):
+                n_vectors=30, strength=None, n_strongest=None):
     """UB (1/A, no 2 pi) of a lattice that indexes most of q (1/A, with
-    2 pi), no cell assumed; reduced.  Returns (ub, info)."""
+    2 pi), no cell assumed; reduced.  Returns (ub, info).
+
+    strength, n_strongest: search with the n_strongest peaks of largest
+    strength (e.g. net counts) only.  CHANGED (22 Dec 2026): weak found
+    peaks that are no reflection of the crystal (background at the
+    threshold; with the Union detector, reflections scattered by the Al of
+    the blades) were half of the 1800 peaks of a simulated Fe4O5 run and
+    made the FFT find a 7x larger triclinic cell; the 50-800 strongest
+    gave the right one.  Index all peaks with the UB afterwards."""
     started = time.time()
     q = np.asarray(q, dtype=float)/(2.0*np.pi)
-    q = q[np.isfinite(q).all(axis=1)]
+    finite = np.isfinite(q).all(axis=1)
+    if strength is not None and n_strongest and \
+            finite.sum() > n_strongest:
+        s = np.where(finite, np.asarray(strength, dtype=float), -np.inf)
+        keep = np.zeros(len(q), bool)
+        keep[np.argsort(-s, kind="stable")[:int(n_strongest)]] = True
+        finite &= keep
+    q = q[finite]
     if len(q) < 4:
         raise ValueError("at least 4 peaks are needed to find a lattice")
     dirs = _directions(step_deg)
@@ -767,7 +785,7 @@ def find_ub_fft(q, d_min=2.5, d_max=30.0, tol=TOL, step_deg=1.2,
         direct = np.linalg.lstsq(q[ok], np.rint(h[ok]), rcond=None)[0].T
     ub, _ = reduce_ub(np.linalg.inv(direct))
     return ub, dict(directions=len(dirs), vectors=len(vectors),
-                    seconds=time.time() - started)
+                    peaks=len(q), seconds=time.time() - started)
 
 
 # --------------------------------------------------- GetUB, with cell --

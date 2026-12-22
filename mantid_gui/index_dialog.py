@@ -3,8 +3,8 @@
 scipy, next to detector_peaks.py); this file only reads the fields, calls it
 and shows what came out.
 
-GetUB   no cell: FFT search, the reduced cell (Possible cells… then gives the
-        conventional one); a cell: the orientation that indexes the most
+GetUB   no cell: FFT search with the strongest peaks (FFT: strongest), the
+        reduced cell (Possible cells… then gives the conventional one); a cell: the orientation that indexes the most
         peaks; a cell and hkl along the beam / up (or a UB): that orientation.
 RefUB   least squares in (direction, TOF) of the indexed peaks: orientation
         always; cell, t0, L1, sample offset, modulation vectors on request.
@@ -79,7 +79,14 @@ def instrument_defaults(handle, path):
     else:
         notes.append("t0 = %.1f %+.1f λ µs: diamond calibration (%s)"
                      % (t0, slope, found[1]))
-    return dict(l1=l1, t0=t0, t0_slope=slope, beam=beam,
+    unwrap = 0.0
+    if handle is not None:
+        try:
+            unwrap, text = geo.tof_gap(handle)
+            notes.append(text)
+        except Exception:
+            unwrap = 0.0
+    return dict(l1=l1, t0=t0, t0_slope=slope, beam=beam, unwrap=unwrap,
                 note="; ".join(notes))
 
 
@@ -246,7 +253,7 @@ class IndexDialog(QtWidgets.QDialog):
         self.t0 = QtWidgets.QLineEdit("%.1f" % defaults["t0"])
         self.t0_slope = QtWidgets.QLineEdit("%.1f" % defaults["t0_slope"])
         self.sample = QtWidgets.QLineEdit("0 0 0")
-        self.unwrap = QtWidgets.QLineEdit("0")
+        self.unwrap = QtWidgets.QLineEdit("%g" % defaults.get("unwrap", 0))
         self.lam_range = QtWidgets.QLineEdit("0.3 20")
         self.lam_range.setToolTip(
             "peaks whose λ (with this t0, L1) is outside are not used and "
@@ -269,7 +276,8 @@ class IndexDialog(QtWidgets.QDialog):
                                  "refined through L1")
         self.unwrap.setToolTip("raw TOF below this (µs) belongs to the "
                                "previous pulse: + one frame (71.43 ms); "
-                               "0 = none")
+                               "0 = none.  Filled from the empty TOF gap of "
+                               "the events, if there is one")
         for r, (name, edit, flag) in enumerate((
                 ("L1 (m)", self.l1, self.r_l1),
                 ("t0 (µs)", self.t0, self.r_t0),
@@ -340,6 +348,7 @@ class IndexDialog(QtWidgets.QDialog):
             "0 = Mantid's IndexPeaks test")
         self.d_min = QtWidgets.QLineEdit("2.5")
         self.d_max = QtWidgets.QLineEdit("30")
+        self.fft_peaks = QtWidgets.QLineEdit("%d" % li.FFT_STRONGEST)
         self.sigma_angle = QtWidgets.QLineEdit("%g" % li.SIGMA_ANGLE)
         self.sigma_tof = QtWidgets.QLineEdit("%g" % li.SIGMA_TOF)
         self.r_cell = QtWidgets.QCheckBox("refine the cell")
@@ -348,13 +357,19 @@ class IndexDialog(QtWidgets.QDialog):
                  ("satellites", self.tol_sat),
                  ("cell edge from (Å)", self.d_min), ("to", self.d_max),
                  ("σ angle (°)", self.sigma_angle),
-                 ("σ TOF (dt/t)", self.sigma_tof))
+                 ("σ TOF (dt/t)", self.sigma_tof),
+                 ("FFT: strongest", self.fft_peaks))
         for k, (name, edit) in enumerate(items):
             form.addWidget(QtWidgets.QLabel(name), k // 2, (k % 2)*2)
             form.addWidget(edit, k // 2, (k % 2)*2 + 1)
         self.d_min.setToolTip("GetUB without a cell: the range of the "
                               "real-space cell edges searched")
         self.d_max.setToolTip(self.d_min.toolTip())
+        self.fft_peaks.setToolTip(
+            "GetUB without a cell: the lattice is searched with this many "
+            "strongest peaks (net), then all peaks are indexed.\nWeak "
+            "found peaks that belong to no reflection (background, "
+            "scattering in the detector) spoil the search.  0 = all peaks")
         form.addWidget(self.r_cell, 4, 0, 1, 2)
         ll.addWidget(box)
         ll.addStretch(1)
@@ -637,11 +652,14 @@ class IndexDialog(QtWidgets.QDialog):
                    % (info["trials"], info["reflections"]))
             self._orientation_only(inst)
         else:
-            ub, info = li.find_ub_fft(q, float(self.d_min.text()),
-                                      float(self.d_max.text()), tols["tol"])
+            ub, info = li.find_ub_fft(
+                q, float(self.d_min.text()), float(self.d_max.text()),
+                tols["tol"], strength=self.net,
+                n_strongest=int(float(self.fft_peaks.text() or 0)))
             self.model = li.Model.from_ub(ub, **common)
-            how = "FFT, no cell (%d directions); the reduced cell" \
-                % info["directions"]
+            how = ("FFT, no cell (%d directions, the %d strongest of %d "
+                   "peaks); the reduced cell"
+                   % (info["directions"], info["peaks"], len(q)))
         self.say("GetUB from %s, %.2f s" % (how, time.time() - started))
         self.say("  cell  " + self._cell_text(self.model.cell))
         self._index_and_report("  ")
