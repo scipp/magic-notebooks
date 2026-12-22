@@ -211,6 +211,63 @@ def event_group(handle, bank_path):
     return None
 
 
+FRAME_US = 1.0e6/14.0       # the ESS frame
+
+
+def tof_gap(handle, frame_us=FRAME_US, bin_us=100.0, sample=3_000_000,
+            min_gap_us=300.0):
+    """Where to unwrap the frame: the middle (µs) of the longest empty TOF
+    gap in the first half of the frame that has events below it (slow
+    neutrons of the previous pulse, e.g. the McStas converter's
+    --tof-window 22,92 puts them at 0..20.6 ms and leaves 20.6..22 ms
+    empty), or 0 if there is none (TOF already one frame, or no clear gap).
+    Up to `sample` events of every bank are read.  Returns (unwrap, note).
+    CHANGED (22 Dec 2026): GetUB without a cell found a 3x too large cell
+    with unwrap 0 on such a file: the wrapped slow neutrons got a wrong λ."""
+    n_bins = int(np.ceil(frame_us/bin_us))
+    hist = np.zeros(n_bins)
+    for path in banks(handle).values():
+        ev = event_group(handle, path)
+        if ev is None or "event_time_offset" not in ev:
+            continue
+        ds = ev["event_time_offset"]
+        n = min(ds.shape[0], sample)
+        if n == 0:
+            continue
+        unit = _text(ds.attrs.get("units", b"ns"))
+        scale = {"ns": 1e-3, "us": 1.0, "µs": 1.0, "ms": 1e3,
+                 "s": 1e6}.get(unit, 1e-3)
+        t = np.asarray(ds[:n], dtype=float)*scale
+        k = np.floor(t/bin_us).astype(np.int64)
+        k = k[(k >= 0) & (k < n_bins)]
+        hist += np.bincount(k, minlength=n_bins)
+    total = hist.sum()
+    if total < 1e4:
+        return 0.0, "unwrap 0: too few events to look for a TOF gap"
+    empty = hist == 0
+    best = None
+    k = 0
+    while k < n_bins//2:
+        if empty[k]:
+            j = k
+            while j < n_bins and empty[j]:
+                j += 1
+            below = hist[:k].sum()
+            if (j - k)*bin_us >= min_gap_us and below > 1e-4*total and \
+                    (best is None or j - k > best[1] - best[0]):
+                best = (k, j)
+            k = j
+        else:
+            k += 1
+    if best is None:
+        return 0.0, "unwrap 0: no empty TOF gap with events below it"
+    lo, hi = best[0]*bin_us, best[1]*bin_us
+    return 0.5*(lo + hi), ("unwrap below %.0f µs: empty TOF %.1f..%.1f ms "
+                           "in the events, %.1f %% of them below it"
+                           % (0.5*(lo + hi), lo/1e3, hi/1e3,
+                              100*hist[:best[0]].sum()/total))
+
+
 # ------------------------------------------------------------- segments --
 SETTINGS = (("omega", "sample_stick_rotation"),
             ("a", "detector_a_rotation"),

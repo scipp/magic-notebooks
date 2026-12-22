@@ -67,7 +67,8 @@ vanadium measured at another A still applies (only vanadium's own 2theta
 dependence - self-shielding, Debye-Waller, multiple scattering, ~1-2 % -
 would differ).  Per voxel the vanadium is far too thin (a few events), so
 it is factorised as T_v (counts of the voxel, all lambda) x s_layer(lambda)
-(the normalised spectrum of its depth layer, layers = quantiles of L2), and
+(the normalised spectrum of its depth layer, layers = quantiles of the
+horizontal distance, the depth in the vertical blades), and
 a peak is divided by V = sum over its footprint of T_v s_layer(v)(lambda_p):
 the vanadium counts per A those voxels would have at its wavelength.  Then
 the TOF Laue Lorentz factor: I ~ |F|^2 lambda^4 / sin^2(theta).
@@ -175,9 +176,16 @@ class Voxels:
         self.l2 = np.linalg.norm(self.xyz, axis=1)
         self.dirs = unit(self.xyz[self.index])
         self.tree = spatial.cKDTree(self.dirs)
-        edges = np.quantile(self.l2[self.index],
+        # CHANGED (22 Dec 2026): layers by the horizontal distance (y up),
+        # the depth in the vertical blades, not by L2: L2 grows as
+        # 1/cos(nu) towards the top and bottom of the bank, so voxels there
+        # fell into the deep layers with their harder spectrum and short-
+        # lambda peaks at |nu| ~ 30 deg came out 15-25 % low (Union-detector
+        # simulation of Fe4O5)
+        self.depth = np.hypot(self.xyz[:, 0], self.xyz[:, 2])
+        edges = np.quantile(self.depth[self.index],
                             np.linspace(0, 1, n_layers + 1))
-        self.layer = np.clip(np.searchsorted(edges, self.l2, "right") - 1,
+        self.layer = np.clip(np.searchsorted(edges, self.depth, "right") - 1,
                              0, n_layers - 1)
         self.n_layers = n_layers
         # live voxels (all depths) per square degree of direction, for the

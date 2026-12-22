@@ -346,3 +346,22 @@ def test_vanadium_error_per_monitor():
     assert np.allclose(v_sc*scale, v_raw)
     assert np.allclose(rel_sc, rel_raw)
     assert (rel_raw < 0.03).all()       # 5 voxels x 400 counts
+
+
+def test_tof_gap_gives_the_unwrap(tmp_path):
+    """Slow neutrons folded to the start of the frame (the McStas converter's
+    --tof-window 22,92: 0..20.6 ms, then nothing to 22 ms): the unwrap
+    point is found in the empty gap; without a gap it stays 0."""
+    rng = np.random.default_rng(3)
+    n = 200_000
+    ids = rng.integers(0, len(voxels_of()), n)
+    t = rng.uniform(22_000, 71_000, n)
+    slow = rng.random(n) < 0.05
+    t[slow] = rng.uniform(100, 20_600, slow.sum())
+    _write(str(tmp_path / "gap.nxs"), ids, t)
+    with h5py.File(str(tmp_path / "gap.nxs"), "r") as h:
+        unwrap, note = geo.tof_gap(h)
+    assert 20_600 <= unwrap <= 22_000, note
+    _write(str(tmp_path / "flat.nxs"), ids, rng.uniform(5_000, 71_000, n))
+    with h5py.File(str(tmp_path / "flat.nxs"), "r") as h:
+        assert geo.tof_gap(h)[0] == 0.0
