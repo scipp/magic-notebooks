@@ -288,6 +288,7 @@ class DetectorsTab(QtWidgets.QWidget):
         self.selected_peak = None        # its index in self.peaks
         self.index_dialog = None         # index_dialog.IndexDialog
         self.integrate_dialog = None     # integrate_dialog.IntegrateDialog
+        self.powder_dialog = None        # powder_dialog.PowderDialog
         self.indexing = None             # UB etc. of the last Apply
         self.index_columns = (0, 1)      # modulation vectors, domains
         outer = QtWidgets.QHBoxLayout(self)
@@ -429,6 +430,14 @@ class DetectorsTab(QtWidgets.QWidget):
         prow.addWidget(self.find)
         prow.addWidget(self.export)
         sl.addLayout(prow)
+        self.powder = QtWidgets.QPushButton("Powder…")
+        self.powder.setToolTip(
+            "powder reduction of the selected banks and segments (none "
+            "selected = all): every event focused to d with its voxel's 2θ, "
+            "per group of 2θ, divided by the vanadium; patterns against the "
+            "focused TOF, exported for cryspy")
+        self.powder.clicked.connect(self.open_powder)
+        sl.addWidget(self.powder)
         outer.addWidget(side)
 
         # ---- right: 3D + colour bar, spectrum below
@@ -494,7 +503,7 @@ class DetectorsTab(QtWidgets.QWidget):
         self.peaks = []
         self.selected_peak = None
         self.indexing = None
-        for name in ("index_dialog", "integrate_dialog"):
+        for name in ("index_dialog", "integrate_dialog", "powder_dialog"):
             if getattr(self, name) is not None:
                 getattr(self, name).close()
                 setattr(self, name, None)
@@ -705,7 +714,7 @@ class DetectorsTab(QtWidgets.QWidget):
         self.peaks = found
         self.selected_peak = None
         self.indexing = None
-        for name in ("index_dialog", "integrate_dialog"):
+        for name in ("index_dialog", "integrate_dialog", "powder_dialog"):
             if getattr(self, name) is not None:
                 getattr(self, name).close()
                 setattr(self, name, None)
@@ -865,6 +874,19 @@ class DetectorsTab(QtWidgets.QWidget):
         self.integrate_dialog.raise_()
         self.integrate_dialog.activateWindow()
         return self.integrate_dialog
+
+    def open_powder(self):
+        """The Powder reduction window (one window)."""
+        import powder_dialog
+        if self.handle is None:
+            return None
+        if self.powder_dialog is None:
+            self.powder_dialog = powder_dialog.PowderDialog(self)
+        self.powder_dialog.refresh_label()
+        self.powder_dialog.show()
+        self.powder_dialog.raise_()
+        self.powder_dialog.activateWindow()
+        return self.powder_dialog
 
     def add_peaks(self, rows):
         """Predicted reflections into the table (after the found peaks)."""

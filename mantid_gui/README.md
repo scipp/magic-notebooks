@@ -194,6 +194,18 @@ window is built when it is first opened).
     quantiles of L2). A peak is divided by the vanadium counts per Å that
     its own voxels would have at its λ, then by the Lorentz factor
     λ⁴/sin²θ.
+  - **Vanadium inelastic factor** (30 Dec 2026). The counts of a voxel fall
+    with 2θ: 0.979 at a bank angle of 60° and 0.956 at 110°, relative to
+    10°, in the Union simulations. McStas truth: the elastic counts with the
+    Debye–Waller factor undone are the same at every angle. All counts
+    divided by those give 1 − A sin²θ, with A = 0.06 at every λ. This is the
+    vanadium's inelastic (Placzek) scattering. TOF cannot separate it: with
+    L1 ≫ L2 an inelastic neutron arrives at almost its incident λ. The
+    vanadium is therefore divided by that factor, voxel by voxel, at its own
+    bank angle. The field **vanadium 1 − A sin²θ, A** = auto fits A so that
+    every voxel counts the same at every bank angle of the vanadium. On the
+    Union vanadium the fit gives 0.066, and the ratios become 1.001. With a
+    single bank angle A = 0.06 is used.
   - **Empty container.** Subtracted per monitor from the peaks (same
     regions, same ω and A) and from the vanadium. If the "empty" holds more
     than 70 % of the vanadium's counts, it is not an empty container and is
@@ -235,6 +247,36 @@ window is built when it is first opened).
   McStas event"), each ray is copied many times. A few rays then look like a
   peak and z is far too high. Raise **min net**, or convert with fewer events
   per weight.
+- **Powder…** (Detectors tab, Dec 2026): powder reduction of the selected
+  banks and segments (none selected = all). The window is `powder_dialog.py`;
+  the work is done in `nexus_powder.py`.
+  - Every event goes to d = λ/(2 sin θ), using the 2θ and L2 of its voxel in
+    its own segment. Events are binned by group of 2θ (default width 10°)
+    in logarithmic d bins (default Δd/d 0.001).
+  - Each bin is divided by the vanadium of the same voxels at the same d.
+    The vanadium uses all its bank angles, each per its own monitor, with
+    its 1 − A sin²θ factor as above. An empty container, if given, is
+    subtracted from both. Bins with less than 2 % of the group's median
+    vanadium are left out.
+  - The result is one pattern per group against the focused TOF
+    t = dtt1·d, with dtt1 = 2 × 252.78 µs/(Å·m) × L × sin θ (L = L1 + L2,
+    both vanadium-weighted means over the group).
+  - **Export for cryspy…** writes one TOF data block per group to a `.rcif`
+    file (`_tof_parameters_zero` 0, `_dtt1`, `_2theta_bank`, and the points
+    `_tof_meas_time` / `_intensity` / `_intensity_sigma`), plus the same as
+    CSV. Before fitting, add the phase, `_tof_profile` and `_tof_background`.
+  - cryspy applies the TOF Lorentz factor d⁴ sin θ itself and needs no
+    incident spectrum, because the vanadium has divided it out. In a
+    white-beam powder a detector element records
+    Φ(λ) ε ΔΩ m|F|² d⁴ sin θ, and the vanadium per d bin is
+    Φ ε ΔΩ 2 sin θ Δd. The area of a peak in d is therefore proportional to
+    m|F|² d⁴; in t it is proportional to m|F|² d⁴ sin θ, the same up to L,
+    so one scale fits every group.
+  - Checked on the Union simulation of Fe4O5 powder (2 K, three bank
+    angles). Peak areas against m|F|² d⁴ from the NCrystal structure factors
+    agree to R 0.057 for d > 0.8 Å, with the same scale in every group from
+    2θ 20° to 170°. At smaller d the reflections overlap, so the check
+    windows include the smooth inelastic background.
 - **3D** (tab next to Values/Plot/Attributes, opened when NXinstrument is
   selected): the components from their NXtransformations chains (origin =
   sample, z along the beam), the beam line through them, and the banks at the
