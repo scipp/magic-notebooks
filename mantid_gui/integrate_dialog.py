@@ -58,7 +58,45 @@ def sibling(path, word):
     return best
 
 
-class IntegrateDialog(QtWidgets.QDialog):
+class FileHandles:
+    """Open NeXus files of a window (self.handles), closed with it."""
+
+    def _open(self, path):
+        if not path:
+            return None
+        if path not in self.handles:
+            self.handles[path] = h5py.File(path, "r")
+        return self.handles[path]
+
+    def closeEvent(self, event):
+        for h in self.handles.values():
+            try:
+                h.close()
+            except Exception:
+                pass
+        self.handles = {}
+        super().closeEvent(event)
+
+
+def tab_instrument(tab):
+    """The instrument of the last Apply of the Index window, or the file's
+    defaults (index_dialog.instrument_defaults) when nothing is indexed."""
+    sol = tab.indexing
+    if sol is not None:
+        d = sol["instrument"]
+        return li.Instrument(d["l1"], d["t0"], d["t0_slope"],
+                             d["sample"], d.get("unwrap", 0.0),
+                             d.get("beam", (0, 0, 1)),
+                             d.get("lam_range", (0.0, np.inf)))
+    import index_dialog
+    d = index_dialog.instrument_defaults(tab.handle, tab.path)
+    return li.Instrument(d["l1"], d["t0"], d["t0_slope"],
+                         unwrap=d.get("unwrap", 0.0),
+                         beam=d.get("beam", (0, 0, 1)),
+                         lam_range=(0.3, 20.0))
+
+
+class IntegrateDialog(FileHandles, QtWidgets.QDialog):
     """Integrate rows of tab.peaks; predict=True first adds every reflection
     the UB puts on the banks (the found ones are kept, not repeated)."""
 
@@ -119,6 +157,16 @@ class IntegrateDialog(QtWidgets.QDialog):
             "something that depends on the angle (background, the vanadium's "
             "own angular dependence).  Unticked: only the vanadium segment(s) "
             "at the bank angle of each sample segment")
+        self.v_placzek = QtWidgets.QLineEdit("auto")
+        self.v_placzek.setToolTip(
+            "the vanadium's inelastic (Placzek) factor 1 - A sin²θ: its counts "
+            "are divided by it, voxel by voxel at its own bank angle.  With "
+            "L1 >> L2 an inelastic neutron arrives at almost its incident "
+            "λ, so TOF cannot separate it, and the counts of a voxel fall "
+            "with 2θ.  auto: A fitted so that every voxel counts the same at "
+            "every bank angle of the vanadium (%.2f, about 3 m_n/M_V, with "
+            "one bank angle); a number: that A; 0: no correction"
+            % ni.PLACZEK_V)
         self.lorentz = QtWidgets.QCheckBox("Lorentz sin²θ/λ⁴")
         self.lorentz.setChecked(True)
         self.scale_by = QtWidgets.QComboBox()
@@ -134,6 +182,10 @@ class IntegrateDialog(QtWidgets.QDialog):
         row.addWidget(QtWidgets.QLabel("scale by"))
         row.addWidget(self.scale_by)
         grid.addLayout(row, 6, 0, 1, 3)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("vanadium 1 - A sin²θ, A"))
+        row.addWidget(self.v_placzek)
+        grid.addLayout(row, 7, 0, 1, 3)
         ll.addWidget(box)
 
         # ---- shape
@@ -278,35 +330,9 @@ class IntegrateDialog(QtWidgets.QDialog):
             self.log.verticalScrollBar().maximum())
         QtWidgets.QApplication.processEvents()
 
-    def _open(self, path):
-        if not path:
-            return None
-        if path not in self.handles:
-            self.handles[path] = h5py.File(path, "r")
-        return self.handles[path]
-
-    def closeEvent(self, event):
-        for h in self.handles.values():
-            try:
-                h.close()
-            except Exception:
-                pass
-        self.handles = {}
-        super().closeEvent(event)
 
     def instrument(self):
-        sol = self.tab.indexing
-        if sol is not None:
-            d = sol["instrument"]
-            return li.Instrument(d["l1"], d["t0"], d["t0_slope"],
-                                 d["sample"], d.get("unwrap", 0.0),
-                                 d.get("beam", (0, 0, 1)),
-                                 d.get("lam_range", (0.0, np.inf)))
-        import index_dialog
-        d = index_dialog.instrument_defaults(self.tab.handle, self.tab.path)
-        return li.Instrument(d["l1"], d["t0"], d["t0_slope"],
-                             unwrap=d.get("unwrap", 0.0),
-                             lam_range=(0.3, 20.0))
+        return tab_instrument(self.tab)
 
     def model(self):
         sol = self.tab.indexing
@@ -484,9 +510,11 @@ class IntegrateDialog(QtWidgets.QDialog):
         live = self._live(paths)
         seg_of = {p: geo.segments(self.tab.handle, p) for p in paths}
         v_all = self.v_all.isChecked()
-        if v_handle is not None and v_all:
+        placzek = {}
+        if v_handle is not None:
             for path in sorted(paths):
-                self._vanadium_angles(v_handle, path, how)
+                placzek[path] = self._vanadium_angles(v_handle, path, how,
+                                                      inst.beam)
         vcache = {}
         results = {}
         notes = []
@@ -511,7 +539,7 @@ class IntegrateDialog(QtWidgets.QDialog):
                     vcache[key] = ni.build_vanadium(
                         v_handle, e_handle if sub_vanadium else None, path,
                         None if v_all else seg, inst, voxels, band, how,
-                        vnotes)
+                        vnotes, placzek_a=placzek.get(path, 0.0))
                     for n in vnotes:
                         self.say("  A %s: %s" % (
                             "all" if v_all else "-" if key[1] is None
@@ -566,27 +594,19 @@ class IntegrateDialog(QtWidgets.QDialog):
                      % (len(groups), len(groups) + len(twins)))
         return keep, twins, {id(self.tab.peaks[i]) for i in groups}
 
-    def _vanadium_angles(self, v_handle, path, how):
-        """The vanadium counts per scale at each bank angle against the
-        first, per group of 4096 voxels (nexus_integration.vanadium_check):
-        1 when the counts belong to the voxel alone."""
+    def _vanadium_angles(self, v_handle, path, how, beam):
+        """The vanadium's A of 1 - A sin²θ (nexus_integration.
+        resolve_placzek) and its counts per scale at each bank angle against
+        the first, before and after (1 when the counts belong to the voxel
+        alone).  Returns A."""
         try:
-            path_v = ni.bank_path_in(v_handle, path)
-            check = ni.vanadium_check(v_handle, path_v, how) \
-                if path_v else None
+            res = ni.resolve_placzek(v_handle, path, how, beam,
+                                     self.v_placzek.text())
         except Exception as trouble:
             self.say("  vanadium per bank angle: %s" % trouble)
-            return
-        if check is None:
-            self.say("  vanadium %s: one bank angle only"
-                     % path.split("/")[-1])
-            return
-        labels, ratio, spread = check
-        self.say("  vanadium %s, counts per scale against the first bank "
-                 "angle (median over voxel groups ± spread):"
-                 % path.split("/")[-1])
-        for lab, r, s in zip(labels, ratio, spread):
-            self.say("    %s: %.4f ± %.4f" % (lab, r, s))
+            return ni.PLACZEK_V
+        ni.say_placzek(self.say, path, res)
+        return res["a"]
 
     def _band_for(self, rows, inst):
         lam = np.array([r["lam"] for r in rows])
